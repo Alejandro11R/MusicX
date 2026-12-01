@@ -498,10 +498,9 @@ impl MpvPlayer {
 
     #[cfg(windows)]
     async fn wait_for_socket(socket_path: &Path) -> Result<NamedPipeClient, CadenceError> {
-        let pipe_name = socket_path.to_string_lossy();
         for _ in 0..SOCKET_CONNECT_MAX_ATTEMPTS {
             if let Ok(client) =
-                tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)
+                tokio::net::windows::named_pipe::ClientOptions::new().open(socket_path)
             {
                 return Ok(client);
             }

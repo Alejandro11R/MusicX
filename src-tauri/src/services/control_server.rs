@@ -303,12 +303,19 @@ impl ControlServer {
             #[cfg(windows)]
             {
                 let pipe_name = socket_path.to_string_lossy().to_string();
+                // Solo la primera instancia reclama el nombre (evita que otro
+                // proceso lo secuestre); las siguientes, creadas mientras la
+                // anterior atiende a un cliente, deben permitir compartirlo.
+                let mut first_instance = true;
                 loop {
                     let server = match ServerOptions::new()
-                        .first_pipe_instance(true)
+                        .first_pipe_instance(first_instance)
                         .create(&pipe_name)
                     {
-                        Ok(s) => s,
+                        Ok(s) => {
+                            first_instance = false;
+                            s
+                        }
                         Err(err) => {
                             tracing::error!(error = %err, "Failed to create named pipe server");
                             tokio::time::sleep(std::time::Duration::from_millis(500)).await;

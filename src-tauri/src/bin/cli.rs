@@ -139,8 +139,7 @@ async fn main() {
     #[cfg(windows)]
     let mut stream = {
         let socket_path = cadence_lib::services::control_server::control_socket_path();
-        let pipe_name = socket_path.to_string_lossy();
-        match ClientOptions::new().open(&pipe_name) {
+        match ClientOptions::new().open(&socket_path) {
             Ok(s) => s,
             Err(_) => {
                 eprintln!("⚠️ No se pudo conectar con Cadence. ¿Está la aplicación ejecutándose?");

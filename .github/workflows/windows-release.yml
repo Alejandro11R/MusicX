@@ -2,12 +2,12 @@ name: Windows Installer
 
 # Genera el instalador .exe de Windows con mpv y yt-dlp incluidos, para que
 # funcione en un PC sin nada instalado. Se lanza a mano desde la pestaña
-# Actions ("Run workflow") o al publicar un tag v*.
+# Actions ("Run workflow"), con cada push a main o al publicar un tag v*.
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-    branches: [feat/windows-release]
+    branches: [main]
 
 permissions:
   contents: read
