@@ -106,13 +106,13 @@ describe("formatHealthDiagnostic", () => {
   it("devuelve mensajes accionables por cada estado de dependencias", () => {
     expect(formatHealthDiagnostic({ mpv: true, yt_dlp: true })).toBeNull();
     expect(formatHealthDiagnostic({ mpv: false, yt_dlp: false })).toBe(
-      "mpv y yt-dlp no están disponibles en PATH. Instálalos y reinicia Cadence.",
+      "No se encontraron mpv ni yt-dlp. Reinstala Cadence (o instálalos y añádelos al PATH) y vuelve a abrirla.",
     );
     expect(formatHealthDiagnostic({ mpv: false, yt_dlp: true })).toBe(
-      "mpv no está disponible en PATH. Instálalo y reinicia Cadence.",
+      "No se pudo iniciar el reproductor de audio (mpv). Reinstala Cadence y vuelve a abrirla.",
     );
     expect(formatHealthDiagnostic({ mpv: true, yt_dlp: false })).toBe(
-      "yt-dlp no está disponible en PATH. Instálalo para buscar y reproducir desde YouTube.",
+      "No se encontró yt-dlp, necesario para buscar y reproducir desde YouTube. Reinstala Cadence.",
     );
   });
 });

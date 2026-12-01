@@ -165,6 +165,30 @@ impl MpvPlayer {
     /// Conecta a mpv, spawnea el proceso y arranca el supervisor que lo
     /// reinicia automáticamente si se cae.
     pub async fn connect(socket_path: PathBuf) -> Result<Self, CadenceError> {
+        let (player, connected) = Self::start(socket_path.clone()).await;
+        if !connected {
+            // Al soltar `player` se cierra el canal de comandos y el
+            // supervisor termina: no queda nada reintentando en segundo plano.
+            return Err(CadenceError::MpvSocketTimeout(socket_path));
+        }
+        Ok(player)
+    }
+
+    /// Como `connect`, pero nunca falla: si mpv no responde a tiempo devuelve
+    /// el reproductor desconectado y el supervisor sigue reintentando. Así la
+    /// app abre igualmente y la UI puede explicar qué falta, en vez de cerrarse
+    /// sin mostrar nada.
+    pub async fn connect_lenient(socket_path: PathBuf) -> Self {
+        let (player, connected) = Self::start(socket_path).await;
+        if !connected {
+            tracing::error!(
+                "mpv did not come up at startup; continuing degraded, supervisor keeps retrying"
+            );
+        }
+        player
+    }
+
+    async fn start(socket_path: PathBuf) -> (Self, bool) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = watch::channel(MpvStatus::default());
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -197,15 +221,14 @@ impl MpvPlayer {
         .await
         .unwrap_or(false);
 
-        if !connected {
-            return Err(CadenceError::MpvSocketTimeout(socket_path));
-        }
-
-        Ok(Self {
-            cmd_tx,
-            status_rx,
-            event_tx,
-        })
+        (
+            Self {
+                cmd_tx,
+                status_rx,
+                event_tx,
+            },
+            connected,
+        )
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -400,7 +423,7 @@ impl MpvPlayer {
             format!("--input-ipc-server={}", socket_path.display())
         };
 
-        let mut cmd = Command::new("mpv");
+        let mut cmd = Command::new(crate::services::binaries::mpv());
         cmd.arg("--idle=yes")
             .arg("--no-video")
             .arg("--vo=null")

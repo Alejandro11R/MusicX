@@ -354,7 +354,7 @@ impl YtDlpService {
         let start = Instant::now();
         tracing::debug!(args = ?args, "[yt-dlp] launching search");
 
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(crate::services::binaries::yt_dlp());
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -409,7 +409,7 @@ impl YtDlpService {
         let start = Instant::now();
         tracing::debug!(args = ?args, "[yt-dlp] launching resolve");
 
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(crate::services::binaries::yt_dlp());
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -39,6 +39,8 @@ pub fn run() {
                 std::path::PathBuf::from(format!(r"\\.\pipe\cadence-mpv-{}", user))
             };
 
+            services::binaries::spawn_yt_dlp_self_update();
+
             // Inicializar servicio de letras (LyricsService) con caché y cliente LRCLIB
             let lyrics = Arc::new(services::lyrics::LyricsService::new());
             app.manage(lyrics.clone());
@@ -50,6 +52,7 @@ pub fn run() {
             let orchestrator = tauri::async_runtime::block_on(
                 PlayerOrchestratorBuilder::new(socket_path.clone())
                     .with_lyrics(lyrics.clone())
+                    .lenient_start()
                     .build(),
             )?;
             app.manage(orchestrator.clone());

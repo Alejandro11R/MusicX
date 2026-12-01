@@ -1,3 +1,4 @@
+pub mod binaries;
 pub mod control_server;
 pub mod focus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

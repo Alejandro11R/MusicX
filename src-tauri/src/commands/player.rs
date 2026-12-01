@@ -27,7 +27,7 @@ pub async fn health(
     let mpv_ok = orchestrator.is_connected();
 
     // yt-dlp health: check if binary exists and runs within a bounded timeout.
-    let mut cmd = tokio::process::Command::new("yt-dlp");
+    let mut cmd = tokio::process::Command::new(crate::services::binaries::yt_dlp());
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

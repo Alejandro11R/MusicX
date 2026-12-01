@@ -1193,6 +1193,7 @@ impl PlayerOrchestrator {
 pub struct PlayerOrchestratorBuilder {
     mpv_socket_path: std::path::PathBuf,
     lyrics: Option<Arc<crate::services::lyrics::LyricsService>>,
+    lenient_start: bool,
 }
 
 impl PlayerOrchestratorBuilder {
@@ -1200,7 +1201,15 @@ impl PlayerOrchestratorBuilder {
         Self {
             mpv_socket_path: socket_path,
             lyrics: None,
+            lenient_start: false,
         }
+    }
+
+    /// No fallar si mpv no arranca: el orquestador se crea desconectado y el
+    /// supervisor sigue reintentando (ver `MpvPlayer::connect_lenient`).
+    pub fn lenient_start(mut self) -> Self {
+        self.lenient_start = true;
+        self
     }
 
     pub fn with_lyrics(mut self, lyrics: Arc<crate::services::lyrics::LyricsService>) -> Self {
@@ -1209,7 +1218,12 @@ impl PlayerOrchestratorBuilder {
     }
 
     pub async fn build(self) -> Result<Arc<PlayerOrchestrator>, CadenceError> {
-        let mpv = Arc::new(MpvPlayer::connect(self.mpv_socket_path).await?);
+        let mpv = if self.lenient_start {
+            MpvPlayer::connect_lenient(self.mpv_socket_path).await
+        } else {
+            MpvPlayer::connect(self.mpv_socket_path).await?
+        };
+        let mpv = Arc::new(mpv);
         let yt_dlp = Arc::new(YtDlpService::new());
 
         let controller = PlaybackController::new(mpv.clone());

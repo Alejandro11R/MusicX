@@ -70,7 +70,7 @@ impl CadenceError {
                 "yt-dlp took too long to respond. Check your connection and try again."
             }
             CadenceError::YtDlpSpawn(_) | CadenceError::YtDlpIo(_) => {
-                "yt-dlp isn't available. Make sure it's installed."
+                "yt-dlp isn't available. Reinstall Cadence."
             }
             CadenceError::YtDlpParse(_) => "Got an unexpected response while searching.",
             CadenceError::MpvSpawn(_)

@@ -65,13 +65,13 @@ export function formatHealthDiagnostic(health: {
   yt_dlp: boolean;
 }): string | null {
   if (!health.mpv && !health.yt_dlp) {
-    return "mpv y yt-dlp no están disponibles en PATH. Instálalos y reinicia Cadence.";
+    return "No se encontraron mpv ni yt-dlp. Reinstala Cadence (o instálalos y añádelos al PATH) y vuelve a abrirla.";
   }
   if (!health.mpv) {
-    return "mpv no está disponible en PATH. Instálalo y reinicia Cadence.";
+    return "No se pudo iniciar el reproductor de audio (mpv). Reinstala Cadence y vuelve a abrirla.";
   }
   if (!health.yt_dlp) {
-    return "yt-dlp no está disponible en PATH. Instálalo para buscar y reproducir desde YouTube.";
+    return "No se encontró yt-dlp, necesario para buscar y reproducir desde YouTube. Reinstala Cadence.";
   }
   return null;
 }
