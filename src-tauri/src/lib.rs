@@ -28,6 +28,10 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        // Auto-actualización desde GitHub Releases (instaladores firmados) y
+        // reinicio tras instalar. La clave pública está en tauri.conf.json.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             services::win_job::init();
             #[cfg(any(target_os = "linux", target_os = "macos"))]

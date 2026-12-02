@@ -2,6 +2,7 @@ import React from "react";
 import { Headphones, Mic2, Pause, Play, Repeat, Sparkles } from "lucide-react";
 import type { SearchResult } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
+import { FavoriteButton } from "@/components/ui/FavoriteButton";
 
 export interface AlbumHeroProps {
   currentTrack: SearchResult | null;
@@ -14,6 +15,8 @@ export interface AlbumHeroProps {
   onToggleLoop: () => void;
   onToggleLyrics: () => void;
   onOpenImmersive?: () => void;
+  isFavorite?: boolean;
+  onToggleFavorite?: (track: SearchResult) => void;
 }
 
 export const AlbumHero = React.memo(function AlbumHero({
@@ -27,6 +30,8 @@ export const AlbumHero = React.memo(function AlbumHero({
   onToggleLoop,
   onToggleLyrics,
   onOpenImmersive,
+  isFavorite,
+  onToggleFavorite,
 }: AlbumHeroProps) {
   if (!currentTrack) return null;
 
@@ -120,6 +125,15 @@ export const AlbumHero = React.memo(function AlbumHero({
           >
             <Repeat className="size-3.5" />
           </button>
+
+          {onToggleFavorite && (
+            <FavoriteButton
+              variant="pill"
+              isFavorite={!!isFavorite}
+              title={currentTrack.title}
+              onToggle={() => onToggleFavorite(currentTrack)}
+            />
+          )}
 
           <button
             type="button"

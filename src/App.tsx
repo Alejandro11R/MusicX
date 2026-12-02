@@ -10,6 +10,7 @@ import React, {
 import { Dialog } from "radix-ui";
 import {
   Clock,
+  Heart,
   Headphones,
   Link2,
   Loader2,
@@ -40,6 +41,8 @@ import { CommandPalette } from "@/components/ui/CommandPalette";
 import { ToastNotification, type ToastMessage } from "@/components/ui/ToastNotification";
 import { useAppShortcuts } from "@/hooks/useAppShortcuts";
 import { useDesktopWindow } from "@/hooks/useDesktopWindow";
+import { UpdateNotice } from "@/components/ui/UpdateNotice";
+import { FAVORITES_STORAGE_KEY, parseFavorites, toggleFavorite } from "@/lib/favorites";
 import { cn } from "@/lib/utils";
 import {
   formatHealthDiagnostic,
@@ -127,6 +130,14 @@ function App() {
   }, []);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const [recentTracks, setRecentTracks] = useState<SearchResult[]>([]);
+  const [favorites, setFavorites] = useState<SearchResult[]>(() => {
+    try {
+      return parseFavorites(localStorage.getItem(FAVORITES_STORAGE_KEY));
+    } catch {
+      return [];
+    }
+  });
+  const [homeTab, setHomeTab] = useState<"recent" | "favorites">("recent");
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isLyricsOpen, setIsLyricsOpen] = useState(false);
@@ -582,6 +593,19 @@ function App() {
     });
   }
 
+  // Favoritos: estable para que las filas memoizadas no se re-rendericen.
+  const handleToggleFavorite = useCallback((track: SearchResult) => {
+    setFavorites((prev) => toggleFavorite(prev, track));
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
+    } catch (e) {
+      console.error("Error al guardar favoritos:", e);
+    }
+  }, [favorites]);
+  const favoriteIds = useMemo(() => new Set(favorites.map((t) => t.id)), [favorites]);
+
   function clearRecent() {
     setRecentTracks([]);
     try {
@@ -815,6 +839,9 @@ function App() {
   // Memoized derived values
   const searchResults = useMemo(() => results, [results]);
   const recentTracksMemo = useMemo(() => recentTracks, [recentTracks]);
+  // Sin recientes, la pestaña "Recientes" no tendría nada: se muestran favoritos.
+  const libraryTab = homeTab === "recent" && recentTracksMemo.length === 0 ? "favorites" : homeTab;
+  const libraryList = libraryTab === "favorites" ? favorites : recentTracksMemo;
   const albumPalette = useAlbumPalette(playerState?.current?.thumbnail_url);
   // Selector: App solo se re-renderiza cuando cambia la línea, no a 2 Hz.
   const currentHeroLyric = usePlaybackSelector((positionSeconds) => {
@@ -1124,6 +1151,8 @@ function App() {
                                   index={index}
                                   onPlay={playTrack}
                                   onAddToQueue={handleAddToQueue}
+                                  isFavorite={favoriteIds.has(track.id)}
+                                  onToggleFavorite={handleToggleFavorite}
                                   onHover={setSelectedIndex}
                                 />
                               );
@@ -1185,28 +1214,58 @@ function App() {
                         onToggleLoop={handleToggleLoop}
                         onToggleLyrics={handleToggleLyrics}
                         onOpenImmersive={() => setIsImmersiveOpen(true)}
+                        isFavorite={favoriteIds.has(playerState.current.id)}
+                        onToggleFavorite={handleToggleFavorite}
                       />
                     )}
 
                     {/* Historial Reciente (cuando no hay búsqueda activa) */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && recentTracksMemo.length > 0 && (
+                    {!isSearching && results.length === 0 && resultsQuery === "" && (recentTracksMemo.length > 0 || favorites.length > 0) && (
                       <div className="flex min-h-0 flex-1 flex-col gap-2">
                         <div className="flex items-center justify-between px-1">
-                          <span className="flex items-center gap-1.5 text-xs font-medium text-white/80">
-                            <Clock className="size-3.5 text-teal-400" />
-                            Recientes
-                          </span>
-                          <button
-                            type="button"
-                            onClick={clearRecent}
-                            className="text-[11px] text-white/70 hover:text-white transition-colors cursor-pointer"
-                          >
-                            Limpiar
-                          </button>
+                          <div role="tablist" aria-label="Biblioteca" className="flex items-center gap-1">
+                            {([
+                              ["recent", "Recientes", Clock, "text-teal-400"],
+                              ["favorites", `Favoritos${favorites.length ? ` (${favorites.length})` : ""}`, Heart, "text-rose-400"],
+                            ] as const).map(([tab, label, Icon, iconColor]) => (
+                              <button
+                                key={tab}
+                                type="button"
+                                role="tab"
+                                aria-selected={libraryTab === tab}
+                                onClick={() => setHomeTab(tab)}
+                                className={cn(
+                                  "flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                                  libraryTab === tab
+                                    ? "bg-white/10 text-white"
+                                    : "text-white/65 hover:text-white",
+                                )}
+                              >
+                                <Icon className={cn("size-3.5", iconColor)} />
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          {libraryTab === "recent" && recentTracksMemo.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={clearRecent}
+                              className="text-[11px] text-white/70 hover:text-white transition-colors cursor-pointer"
+                            >
+                              Limpiar
+                            </button>
+                          )}
                         </div>
+                        {libraryList.length === 0 ? (
+                          <p className="px-2 pt-6 text-center text-[11px] text-white/65">
+                            {libraryTab === "favorites"
+                              ? "Pulsa el corazón de una canción para guardarla aquí."
+                              : "Aún no has escuchado nada."}
+                          </p>
+                        ) : (
                         <ScrollArea className="min-h-0 flex-1 pr-1">
                           <ol className="flex flex-col gap-1.5 pb-32">
-                            {recentTracksMemo.map((track) => {
+                            {libraryList.map((track) => {
                               const isCurrentItemLoading = loadingTrackId === track.id;
                               const isCurrentTrackPlaying = playerState?.current?.id === track.id;
 
@@ -1218,11 +1277,14 @@ function App() {
                                   isLoading={isCurrentItemLoading}
                                   onPlay={playTrack}
                                   onAddToQueue={handleAddToQueue}
+                                  isFavorite={favoriteIds.has(track.id)}
+                                  onToggleFavorite={handleToggleFavorite}
                                 />
                               );
                             })}
                           </ol>
                         </ScrollArea>
+                        )}
                       </div>
                     )}
 
@@ -1242,7 +1304,7 @@ function App() {
                     )}
 
                     {/* Pantalla vacía inicial accionable cuando no hay nada en reproducción ni historial */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && recentTracksMemo.length === 0 && (
+                    {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && recentTracksMemo.length === 0 && favorites.length === 0 && (
                       <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center px-4 py-6 select-none">
                         <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-teal-300 shadow-lg">
                           <Headphones className="size-6" />
@@ -1465,6 +1527,9 @@ function App() {
 
       {/* Notificación Toast con Deshacer */}
       <ToastNotification toast={toast} onClose={() => setToast(null)} />
+
+      {/* Aviso de nueva versión (solo en la app instalada) */}
+      <UpdateNotice />
     </main>
   );
 }

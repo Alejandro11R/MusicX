@@ -1,5 +1,6 @@
 import React from "react";
 import { Headphones, Loader2, Plus } from "lucide-react";
+import { FavoriteButton } from "@/components/ui/FavoriteButton";
 import { EqualizerBars } from "@/components/ui/EqualizerBars";
 import { formatDuration } from "@/lib/playback";
 import type { SearchResult } from "@/lib/tauri";
@@ -15,6 +16,8 @@ export interface SearchResultItemProps {
   // invalide en cada tick de progreso.
   onPlay: (track: SearchResult) => void;
   onAddToQueue?: (track: SearchResult, e: React.MouseEvent) => void;
+  isFavorite?: boolean;
+  onToggleFavorite?: (track: SearchResult) => void;
   onHover: (index: number) => void;
 }
 
@@ -26,6 +29,8 @@ export const SearchResultItem = React.memo(function SearchResultItem({
   index,
   onPlay,
   onAddToQueue,
+  isFavorite,
+  onToggleFavorite,
   onHover,
 }: SearchResultItemProps) {
   return (
@@ -94,6 +99,16 @@ export const SearchResultItem = React.memo(function SearchResultItem({
           </span>
         </div>
       </button>
+      {onToggleFavorite && (
+        <FavoriteButton
+          isFavorite={!!isFavorite}
+          title={track.title}
+          onToggle={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(track);
+          }}
+        />
+      )}
       {onAddToQueue && (
         <button
           type="button"

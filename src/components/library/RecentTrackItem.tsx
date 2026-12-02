@@ -1,5 +1,6 @@
 import React from "react";
 import { Headphones, Loader2, Plus } from "lucide-react";
+import { FavoriteButton } from "@/components/ui/FavoriteButton";
 import { EqualizerBars } from "@/components/ui/EqualizerBars";
 import { formatDuration } from "@/lib/playback";
 import type { SearchResult } from "@/lib/tauri";
@@ -12,6 +13,8 @@ export interface RecentTrackItemProps {
   // Handlers estables (reciben el track) para que React.memo funcione.
   onPlay: (track: SearchResult) => void;
   onAddToQueue?: (track: SearchResult, e: React.MouseEvent) => void;
+  isFavorite?: boolean;
+  onToggleFavorite?: (track: SearchResult) => void;
 }
 
 export const RecentTrackItem = React.memo(function RecentTrackItem({
@@ -20,6 +23,8 @@ export const RecentTrackItem = React.memo(function RecentTrackItem({
   isLoading,
   onPlay,
   onAddToQueue,
+  isFavorite,
+  onToggleFavorite,
 }: RecentTrackItemProps) {
   return (
     <li
@@ -85,6 +90,16 @@ export const RecentTrackItem = React.memo(function RecentTrackItem({
           </span>
         </div>
       </button>
+      {onToggleFavorite && (
+        <FavoriteButton
+          isFavorite={!!isFavorite}
+          title={track.title}
+          onToggle={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(track);
+          }}
+        />
+      )}
       {onAddToQueue && (
         <button
           type="button"

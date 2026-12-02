@@ -1,7 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "resources": {
       "binaries/windows/mpv.exe": "mpv.exe",
       "binaries/windows/yt-dlp.exe": "yt-dlp.exe"
@@ -13,6 +15,7 @@
       "nsis": {
         "installMode": "currentUser"
       }
-    }
+    },
+    "createUpdaterArtifacts": true
   }
 }
