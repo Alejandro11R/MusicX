@@ -6,4 +6,5 @@ pub mod local_transport;
 pub mod lyrics;
 pub mod mpv_event;
 pub mod orchestrator;
+pub(crate) mod win_job;
 pub mod yt_dlp;

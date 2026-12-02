@@ -29,15 +29,13 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            services::win_job::init();
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let socket_path = services::local_transport::runtime_dir(true)?;
             #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             let socket_path = std::env::temp_dir().join("cadence-mpv.sock");
             #[cfg(windows)]
-            let socket_path = {
-                let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
-                std::path::PathBuf::from(format!(r"\\.\pipe\cadence-mpv-{}", user))
-            };
+            let socket_path = std::path::PathBuf::new(); // The supervisor allocates each pipe.
 
             services::binaries::spawn_yt_dlp_self_update();
 

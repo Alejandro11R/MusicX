@@ -5,6 +5,8 @@ use crate::models::player_state::PlayerState;
 use crate::services::orchestrator::PlayerOrchestrator;
 use tauri::{Emitter, State};
 
+const YT_DLP_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[tauri::command]
 pub async fn state(
     orchestrator: State<'_, Arc<PlayerOrchestrator>>,
@@ -36,15 +38,22 @@ pub async fn health(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let yt_dlp_ok = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.status())
-        .await
-        .map(|res| res.map(|status| status.success()).unwrap_or(false))
-        .unwrap_or(false);
+    let yt_dlp_ok = match crate::services::binaries::launch_yt_dlp(&mut cmd).await {
+        Ok(probe) => yt_dlp_responds(probe).await,
+        Err(_) => false,
+    };
 
     Ok(HealthStatus {
         mpv: mpv_ok,
         yt_dlp: yt_dlp_ok,
     })
+}
+
+async fn yt_dlp_responds(
+    probe: impl std::future::Future<Output = std::io::Result<std::process::Output>>,
+) -> bool {
+    matches!(tokio::time::timeout(YT_DLP_HEALTH_TIMEOUT, probe).await,
+        Ok(Ok(output)) if output.status.success())
 }
 
 /// Suscribe a eventos del orquestador (TrackStarted, TrackEnded, StateChanged,
@@ -77,4 +86,30 @@ pub async fn subscribe_events(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+
+    #[tokio::test]
+    async fn health_accepts_a_probe_slower_than_five_seconds() {
+        assert!(
+            yt_dlp_responds(async {
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })
+            .await
+        );
+    }
 }

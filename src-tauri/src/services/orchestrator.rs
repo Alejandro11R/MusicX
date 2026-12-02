@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -217,7 +217,9 @@ pub struct PlayerOrchestrator {
     /// Última posición conocida, para reanudar tras reconectar.
     last_position: AtomicU64,
     /// Evita recuperaciones/reconexiones concurrentes.
-    recovering: AtomicBool,
+    recovering: Mutex<()>,
+    recovery_attempts: AtomicU32,
+    load_id: AtomicU64,
     /// `subscribe_events` es idempotente.
     events_subscribed: AtomicBool,
     queue: RwLock<Vec<QueueItem>>,
@@ -264,7 +266,9 @@ impl PlayerOrchestrator {
             desired_loop: AtomicBool::new(initial_status.looping),
             desired_paused: AtomicBool::new(false),
             last_position: AtomicU64::new(0.0f64.to_bits()),
-            recovering: AtomicBool::new(false),
+            recovering: Mutex::new(()),
+            recovery_attempts: AtomicU32::new(0),
+            load_id: AtomicU64::new(0),
             events_subscribed: AtomicBool::new(false),
             queue: RwLock::new(Vec::new()),
             current_queue_index: RwLock::new(None),
@@ -333,26 +337,37 @@ impl PlayerOrchestrator {
                 }
             }
             PauseChanged { paused } => {
-                if self.current_track.read().await.is_some() {
+                let mut mode = self.mode.write().await;
+                if matches!(*mode, PlayerMode::Playing | PlayerMode::Paused) {
                     let new_mode = if paused {
                         PlayerMode::Paused
                     } else {
                         PlayerMode::Playing
                     };
-                    self.set_mode(new_mode).await;
+                    if *mode != new_mode {
+                        *mode = new_mode;
+                        let _ = self
+                            .event_tx
+                            .send(OrchestratorEvent::StateChanged(new_mode));
+                    }
+                }
+            }
+            FileLoaded { load_id } => {
+                let _effects = self.effects.lock().await;
+                if self.owns(self.loaded_intent.load(Ordering::SeqCst))
+                    && self.load_id.load(Ordering::SeqCst) == load_id
+                {
+                    self.recovery_attempts.store(0, Ordering::SeqCst);
                 }
             }
             EndFile {
                 reason,
                 position_seconds,
                 error,
+                load_id,
             } => {
-                if let Some(position) = position_seconds {
-                    if position.is_finite() && position >= 0.0 {
-                        store_f64(&self.last_position, position);
-                    }
-                }
-                self.handle_end_file(reason, error).await;
+                self.handle_end_file(reason, error, load_id, position_seconds)
+                    .await;
             }
             Disconnected => {
                 let _ = self
@@ -376,18 +391,32 @@ impl PlayerOrchestrator {
         }
     }
 
-    async fn handle_end_file(&self, reason: String, error: Option<String>) {
+    async fn handle_end_file(
+        &self,
+        reason: String,
+        error: Option<String>,
+        load_id: Option<u64>,
+        position_seconds: Option<f64>,
+    ) {
         if is_abort_reason(&reason) {
             tracing::debug!(reason = %reason, "ignoring aborted file (loadfile/stop)");
             return;
         }
 
-        let intent = self.intent.load(Ordering::SeqCst);
-        if self.loaded_intent.load(Ordering::SeqCst) != intent {
-            return;
-        }
+        let (intent, track) = {
+            let _effects = self.effects.lock().await;
+            let intent = self.intent.load(Ordering::SeqCst);
+            if self.loaded_intent.load(Ordering::SeqCst) != intent
+                || load_id.is_some_and(|id| id != self.load_id.load(Ordering::SeqCst))
+            {
+                return;
+            }
+            if let Some(position) = position_seconds.filter(|p| p.is_finite() && *p >= 0.0) {
+                store_f64(&self.last_position, position);
+            }
+            (intent, self.current_track.read().await.clone())
+        };
         let failed = reason == "error" || error.is_some();
-        let track = self.current_track.read().await.clone();
 
         if failed {
             tracing::warn!(reason = %reason, error = ?error, "mpv failed to play current track");
@@ -427,165 +456,146 @@ impl PlayerOrchestrator {
     /// Una URL firmada caducó o el stream falló: invalidamos caché, resolvemos
     /// de nuevo y reanudamos desde la última posición conocida.
     async fn recover_track(&self, track: SearchResult, position: f64, intent: u64) {
-        if self.loaded_intent.load(Ordering::SeqCst) != intent {
+        let Ok(_recovery) = self.recovering.try_lock() else {
             return;
-        }
-        if self.recovering.swap(true, Ordering::SeqCst) {
-            return;
-        }
-
-        let mut last_error: Option<String> = None;
-        for attempt in 0..=MAX_URL_RETRIES {
-            if attempt > 0 {
-                sleep(URL_RETRY_DELAY * attempt).await;
-            }
-
-            if !self.owns(intent) {
-                break;
-            }
-            self.resolver.invalidate(&track.id);
-            let resolved = self.resolver.resolve_audio(&track.id).await;
-            let _effects = self.effects.lock().await;
-            if !self.owns(intent) {
-                break;
-            }
-            match resolved {
-                Ok(url) => match self.controller.mpv.load(&url).await {
-                    Ok(()) => {
-                        if !self.owns(intent) {
-                            self.recovering.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        if let Err(err) = self.apply_desired_output().await {
-                            tracing::warn!(error = %err, "failed to restore volume/loop after retry");
-                        }
-                        if position > 1.0 {
-                            if let Err(err) = self.controller.seek(position).await {
-                                tracing::warn!(error = %err, "failed to resume position after retry");
-                            }
-                        }
-                        let paused = self.desired_paused.load(Ordering::SeqCst);
-                        let _ = if paused {
-                            self.controller.pause().await
-                        } else {
-                            self.controller.resume().await
-                        };
-                        if !self.owns(intent) {
-                            self.recovering.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        self.set_mode(if paused {
-                            PlayerMode::Paused
-                        } else {
-                            PlayerMode::Playing
-                        })
-                        .await;
-                        let _ = self
-                            .event_tx
-                            .send(OrchestratorEvent::TrackStarted(track.clone()));
-                        tracing::info!(
-                            video_id = %track.id,
-                            attempt,
-                            "recovered playback after expired URL"
-                        );
-                        self.recovering.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    Err(err) => last_error = Some(err.to_string()),
-                },
-                Err(err) => last_error = Some(err.to_string()),
-            }
-            tracing::warn!(
-                video_id = %track.id,
-                attempt,
-                error = ?last_error,
-                "retry to resolve audio URL failed"
-            );
-        }
-
-        self.recovering.store(false, Ordering::SeqCst);
-        let _effects = self.effects.lock().await;
-        if !self.owns(intent) {
-            return;
-        }
-        let message = last_error.unwrap_or_else(|| "Couldn't recover this track".to_string());
-        let _ = self
-            .event_tx
-            .send(OrchestratorEvent::PlaybackError(message));
-        *self.current_track.write().await = None;
-        self.set_mode(PlayerMode::Stopped).await;
+        };
+        self.retry_playback(track, position, intent, false).await;
     }
 
     /// mpv se reinició: re-aplicamos volumen/loop y, si había un track,
     /// volvemos a cargarlo en la posición donde estaba.
     async fn restore_after_reconnect(&self) {
         let intent = self.intent.load(Ordering::SeqCst);
-        if self.recovering.swap(true, Ordering::SeqCst) {
+        let _recovery = self.recovering.lock().await;
+        if !self.owns(intent) || self.loaded_intent.load(Ordering::SeqCst) != intent {
             return;
         }
 
         let track = self.current_track.read().await.clone();
-        if self.loaded_intent.load(Ordering::SeqCst) != intent {
-            self.recovering.store(false, Ordering::SeqCst);
-            return;
-        }
         if let Some(track) = track {
             let position = load_f64(&self.last_position);
-            let resolved = self.resolver.resolve_audio(&track.id).await;
-            let _effects = self.effects.lock().await;
-            if !self.owns(intent) {
-                self.recovering.store(false, Ordering::SeqCst);
-                return;
-            }
-            match resolved {
-                Ok(url) => match self.controller.mpv.load(&url).await {
-                    Ok(()) => {
-                        if !self.owns(intent) {
-                            self.recovering.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        let _ = self.apply_desired_output().await;
-                        if position > 1.0 {
-                            let _ = self.controller.seek(position).await;
-                        }
-                        let paused = self.desired_paused.load(Ordering::SeqCst);
-                        let _ = if paused {
-                            self.controller.pause().await
-                        } else {
-                            self.controller.resume().await
-                        };
-                        if !self.owns(intent) {
-                            self.recovering.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        self.set_mode(if paused {
-                            PlayerMode::Paused
-                        } else {
-                            PlayerMode::Playing
-                        })
-                        .await;
-                        tracing::info!(
-                            video_id = %track.id,
-                            position,
-                            "playback restored after reconnect"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "could not reload track after reconnect");
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(error = %err, "could not resolve track after reconnect");
-                }
-            }
+            self.retry_playback(track, position, intent, true).await;
         } else {
             let _effects = self.effects.lock().await;
             if self.owns(intent) {
                 let _ = self.apply_desired_output().await;
             }
         }
+    }
 
-        self.recovering.store(false, Ordering::SeqCst);
+    async fn retry_playback(
+        &self,
+        track: SearchResult,
+        position: f64,
+        intent: u64,
+        reconnecting: bool,
+    ) {
+        loop {
+            let attempt = {
+                let _effects = self.effects.lock().await;
+                if !self.owns(intent)
+                    || self.loaded_intent.load(Ordering::SeqCst) != intent
+                    || self.current_track.read().await.is_none()
+                {
+                    return;
+                }
+                let attempt = self.recovery_attempts.load(Ordering::SeqCst);
+                if attempt >= MAX_URL_RETRIES {
+                    *self.current_track.write().await = None;
+                    self.desired_paused.store(false, Ordering::SeqCst);
+                    store_f64(&self.last_position, 0.0);
+                    self.set_mode(PlayerMode::Stopped).await;
+                    let _ = self.event_tx.send(OrchestratorEvent::PlaybackError(
+                        "Couldn't restore playback. Try playing the track again.".into(),
+                    ));
+                    return;
+                }
+                self.recovery_attempts.store(attempt + 1, Ordering::SeqCst);
+                attempt
+            };
+            if attempt > 0 {
+                sleep(URL_RETRY_DELAY * attempt).await;
+            }
+            if !self.owns(intent) {
+                return;
+            }
+            if !reconnecting || attempt > 0 {
+                self.resolver.invalidate(&track.id);
+            }
+            let resolved = self.resolver.resolve_audio(&track.id).await;
+            let _effects = self.effects.lock().await;
+            if !self.owns(intent) {
+                return;
+            }
+            let restored = async {
+                self.load_track(&resolved?).await?;
+                if !self.owns(intent) {
+                    return Ok(false);
+                }
+                if let Err(err) = self.apply_desired_output().await {
+                    tracing::warn!(error = %err, "could not restore audio settings");
+                }
+                if position > 1.0 {
+                    if let Err(err) = self.controller.seek(position).await {
+                        tracing::warn!(error = %err, "could not restore position");
+                    }
+                }
+                self.apply_desired_pause().await
+            }
+            .await;
+            if !self.owns(intent) {
+                return;
+            }
+            match restored {
+                Ok(paused) => {
+                    self.publish_pause_mode(paused).await;
+                    if !reconnecting {
+                        let _ = self.event_tx.send(OrchestratorEvent::TrackStarted(track));
+                    }
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(video_id = %track.id, attempt, reconnecting, error = %err,
+                        "could not restore playback");
+                }
+            }
+        }
+    }
+
+    async fn load_track(&self, url: &str) -> Result<(), CadenceError> {
+        let id = self.load_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.controller.mpv.load_with_id(url, Some(id)).await
+    }
+
+    async fn apply_desired_pause(&self) -> Result<bool, CadenceError> {
+        let paused = self.desired_paused.load(Ordering::SeqCst);
+        if paused {
+            self.controller.pause().await?;
+        } else {
+            self.controller.resume().await?;
+        }
+        Ok(paused)
+    }
+
+    async fn publish_pause_mode(&self, acknowledged_pause: bool) {
+        let mut mode = self.mode.write().await;
+        let status = self.controller.status();
+        let paused = if status.connected {
+            status.paused
+        } else {
+            acknowledged_pause
+        };
+        let new_mode = if paused {
+            PlayerMode::Paused
+        } else {
+            PlayerMode::Playing
+        };
+        if *mode != new_mode {
+            *mode = new_mode;
+            let _ = self
+                .event_tx
+                .send(OrchestratorEvent::StateChanged(new_mode));
+        }
     }
 
     async fn apply_desired_output(&self) -> Result<(), CadenceError> {
@@ -703,15 +713,26 @@ impl PlayerOrchestrator {
         // `loadfile` reemplaza el archivo actual; no hace falta stop previo
         // (un stop extra generaría end-file y podría disparar una recuperación).
         self.loaded_intent.store(intent, Ordering::SeqCst);
-        let loaded = self.controller.mpv.load(&audio_url).await;
+        self.recovery_attempts.store(0, Ordering::SeqCst);
+        let loaded = self.load_track(&audio_url).await;
         if !self.owns(intent) {
             return Ok(());
         }
-        if let Err(err) = loaded {
-            *self.current_track.write().await = None;
-            self.set_mode(PlayerMode::Stopped).await;
-            return Err(err);
+        let paused = match loaded {
+            Ok(()) => self.apply_desired_pause().await,
+            Err(err) => Err(err),
+        };
+        if !self.owns(intent) {
+            return Ok(());
         }
+        let paused = match paused {
+            Ok(paused) => paused,
+            Err(err) => {
+                *self.current_track.write().await = None;
+                self.set_mode(PlayerMode::Stopped).await;
+                return Err(err);
+            }
+        };
 
         if let Err(err) = self.apply_desired_output().await {
             tracing::warn!(error = %err, "failed to apply volume/loop on play");
@@ -731,7 +752,7 @@ impl PlayerOrchestrator {
         if !self.owns(intent) {
             return Ok(());
         }
-        self.set_mode(PlayerMode::Playing).await;
+        self.publish_pause_mode(paused).await;
         let _ = self
             .event_tx
             .send(OrchestratorEvent::TrackStarted(track.clone()));
@@ -1184,7 +1205,7 @@ impl PlayerOrchestrator {
 
     /// Apaga el orquestador y mpv.
     pub async fn shutdown(&self) {
-        let _ = self.stop().await;
+        self.begin_intent(None);
         self.controller.mpv.shutdown().await;
     }
 }
@@ -1251,6 +1272,160 @@ impl PlayerOrchestratorBuilder {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn next_from_paused_waits_for_unpause_ack_before_publishing_playing() {
+        let (mpv, mut commands) = MpvPlayer::controlled_fake();
+        let mpv = Arc::new(mpv);
+        let player = PlayerOrchestrator::new(
+            PlaybackController::new(mpv.clone()),
+            TrackResolver::new(Arc::new(YtDlpService::new())),
+            mpv.subscribe_events(),
+            mpv.subscribe_status(),
+            None,
+        );
+        let starting = player.play(track("playing"));
+        let acknowledge_start = async {
+            loop {
+                let (name, reply) = commands.recv().await.unwrap();
+                reply.send(Ok(())).unwrap();
+                if name == "force-media-title" {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(starting, acknowledge_start);
+        result.unwrap();
+        let acknowledge_pause = async {
+            let (name, reply) = commands.recv().await.unwrap();
+            assert_eq!(name, "pause");
+            reply.send(Ok(())).unwrap();
+        };
+        let (result, ()) = tokio::join!(player.pause(), acknowledge_pause);
+        result.unwrap();
+        player.set_mode(PlayerMode::Paused).await;
+        player.add_to_queue(track("successor")).await;
+        let mut events = player.subscribe_events();
+
+        let next = player.next();
+        let acknowledge_next = async {
+            let (name, reply) = commands.recv().await.unwrap();
+            assert_eq!(name, "load:/fake.wav");
+            reply.send(Ok(())).unwrap();
+            let (name, reply) = commands.recv().await.unwrap();
+            assert_eq!(name, "resume");
+            assert_eq!(last_mode(&mut events), Some(PlayerMode::Loading));
+            reply.send(Ok(())).unwrap();
+            loop {
+                let (name, reply) = commands.recv().await.unwrap();
+                reply.send(Ok(())).unwrap();
+                if name == "force-media-title" {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(next, acknowledge_next);
+        result.unwrap();
+        assert!(!player.desired_paused.load(Ordering::SeqCst));
+        assert_eq!(last_mode(&mut events), Some(PlayerMode::Playing));
+    }
+
+    #[tokio::test]
+    async fn shutdown_bypasses_in_flight_playback_effects() {
+        let player = fixture();
+        let _effects = player.effects.lock().await;
+        tokio::time::timeout(Duration::from_secs(1), player.shutdown())
+            .await
+            .unwrap();
+        assert!(matches!(
+            player.controller.pause().await,
+            Err(CadenceError::MpvConnectionClosed)
+        ));
+    }
+
+    async fn report_rejected_stream(player: &Arc<PlayerOrchestrator>, load_id: u64) {
+        player
+            .handle_mpv_event(MpvEvent::EndFile {
+                reason: "error".into(),
+                position_seconds: None,
+                error: Some("signed stream rejected".into()),
+                load_id: Some(load_id),
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_stream_exhausts_retry_budget_despite_load_acknowledgements() {
+        let player = fixture();
+        player.play(track("broken")).await.unwrap();
+        let mut events = player.subscribe_events();
+        for _ in 0..MAX_URL_RETRIES {
+            let current = player.load_id.load(Ordering::SeqCst);
+            report_rejected_stream(&player, current).await;
+            assert_eq!(player.load_id.load(Ordering::SeqCst), current + 1);
+            assert!(player.get_state().await.current.is_some());
+        }
+        let current = player.load_id.load(Ordering::SeqCst);
+        report_rejected_stream(&player, current).await;
+        assert_eq!(player.load_id.load(Ordering::SeqCst), current);
+        assert_eq!(player.get_state().await.status, PlaybackStatus::Stopped);
+        assert_eq!(*player.mode.read().await, PlayerMode::Stopped);
+        let errors = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, OrchestratorEvent::PlaybackError(_)))
+            .count();
+        assert_eq!(errors, 1);
+    }
+
+    #[tokio::test]
+    async fn only_matching_file_loaded_replenishes_the_retry_budget() {
+        let player = fixture();
+        player.play(track("recoverable")).await.unwrap();
+        let first_load = player.load_id.load(Ordering::SeqCst);
+        report_rejected_stream(&player, first_load).await;
+        let second_load = player.load_id.load(Ordering::SeqCst);
+
+        player
+            .handle_mpv_event(MpvEvent::FileLoaded {
+                load_id: first_load,
+            })
+            .await;
+        report_rejected_stream(&player, first_load).await;
+        assert_eq!(player.recovery_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(player.load_id.load(Ordering::SeqCst), second_load);
+
+        player
+            .handle_mpv_event(MpvEvent::FileLoaded {
+                load_id: second_load,
+            })
+            .await;
+        assert_eq!(player.recovery_attempts.load(Ordering::SeqCst), 0);
+        report_rejected_stream(&player, second_load).await;
+        assert_eq!(player.recovery_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(player.load_id.load(Ordering::SeqCst), second_load + 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_resolution_failure_retries_then_stops_with_playback_error() {
+        let player = fixture();
+        player.play(track("playing")).await.unwrap();
+        player.current_track.write().await.as_mut().unwrap().id =
+            "local:/resolution-error.wav".into();
+        let mut events = player.subscribe_events();
+        player.restore_after_reconnect().await;
+        assert_eq!(
+            player.recovery_attempts.load(Ordering::SeqCst),
+            MAX_URL_RETRIES
+        );
+        assert_eq!(player.get_state().await.status, PlaybackStatus::Stopped);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            OrchestratorEvent::StateChanged(PlayerMode::Stopped)
+        ));
+        assert!(
+            matches!(events.try_recv().unwrap(), OrchestratorEvent::PlaybackError(message)
+            if message == "Couldn't restore playback. Try playing the track again.")
+        );
+    }
 
     #[tokio::test]
     async fn duplicate_gap_and_rejection_boundaries() {
@@ -1658,7 +1833,7 @@ mod tests {
             "retained audio must restore on reconnect"
         );
         player.resume().await.unwrap();
-        player.handle_end_file("eof".into(), None).await;
+        player.handle_end_file("eof".into(), None, None, None).await;
         assert_eq!(player.get_state().await.current.unwrap().title, "successor");
         assert_eq!(mode, Some(PlayerMode::Playing));
         let mut ended = 0;
