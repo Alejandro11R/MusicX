@@ -186,9 +186,9 @@ export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
           height: "60vw",
           top: "-10%",
           left: "-10%",
-          background: accent,
+          color: accent,
           animationDelay: "0s",
-          transition: "background 900ms ease",
+          transition: "color 900ms ease",
         }}
       />
       <div
@@ -198,9 +198,9 @@ export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
           height: "55vw",
           bottom: "-5%",
           right: "-5%",
-          background: accent2,
+          color: accent2,
           animationDelay: "-4s",
-          transition: "background 900ms ease",
+          transition: "color 900ms ease",
         }}
       />
       <div
@@ -210,9 +210,9 @@ export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
           height: "45vw",
           top: "25%",
           left: "55%",
-          background: accent3,
+          color: accent3,
           animationDelay: "-8s",
-          transition: "background 900ms ease",
+          transition: "color 900ms ease",
         }}
       />
     </div>

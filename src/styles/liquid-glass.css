@@ -98,11 +98,17 @@
     );
   }
 
+  /* Sin `filter: blur()`: con la animación infinita, el desenfoque se
+     recalculaba en la GPU en cada fotograma, todo el tiempo. El degradado
+     radial da el mismo borde suave y el movimiento queda en transform
+     (composición pura). El color llega por `color` para que `currentColor`
+     siga transicionando al cambiar de canción. */
   .mesh-blob {
     position: absolute;
     border-radius: 50%;
-    filter: blur(64px);
+    background: radial-gradient(closest-side, currentColor 0%, currentColor 30%, transparent 100%);
     opacity: 0.35;
+    will-change: transform;
     animation: mesh-drift 14s ease-in-out infinite alternate;
   }
 

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { FocusState, PlayerState, SearchResult } from "@/lib/tauri";
+import { usePlaybackPosition } from "@/lib/playback-position";
 
 /* ============================================================
  * Focus Studio
@@ -901,7 +902,7 @@ export const FocusNowPlayingDock = React.memo(function FocusNowPlayingDock({
   if (!current && !isTrackLoading) return null;
 
   const duration = Math.max(playerState?.duration_seconds ?? 0, 1);
-  const position = Math.max(0, playerState?.position_seconds ?? 0);
+  const position = Math.max(0, usePlaybackPosition());
   const progress = Math.min(100, (position / duration) * 100);
 
   return (

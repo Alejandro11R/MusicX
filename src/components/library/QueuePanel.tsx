@@ -9,7 +9,8 @@ import { cn } from "@/lib/utils";
 export interface QueuePanelProps {
   queue: QueueItem[];
   currentTrackId?: string;
-  onPlayItem: (index: number) => void;
+  /** Recibe el ID del elemento (no el índice: la cola puede cambiar entre el render y el clic). */
+  onPlayItem: (itemId: string) => void;
   onRemoveItem: (id: string, e: React.MouseEvent) => void;
   onClearQueue: () => void;
   onClose: () => void;
@@ -61,7 +62,7 @@ export const QueuePanel = React.memo(function QueuePanel({
       ) : (
         <ScrollArea className="min-h-0 flex-1 pr-1">
           <ol className="flex flex-col gap-1.5 pb-32">
-            {queue.map((item, index) => {
+            {queue.map((item) => {
               const isCurrent = currentTrackId === item.track.id;
               return (
                 <li key={item.id}>
@@ -75,7 +76,7 @@ export const QueuePanel = React.memo(function QueuePanel({
                     <button
                       type="button"
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                      onClick={() => onPlayItem(index)}
+                      onClick={() => onPlayItem(item.id)}
                     >
                       <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-white/5 border border-white/10 shadow-sm">
                         <img

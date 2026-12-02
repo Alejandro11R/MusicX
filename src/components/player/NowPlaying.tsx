@@ -22,6 +22,7 @@ import { extractDominantColor } from "@/lib/album-color";
 import { safeDuration, safePosition } from "@/lib/playback";
 import type { AudioPreset, PlayerState } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
+import { usePlaybackPosition } from "@/lib/playback-position";
 
 const AUDIO_PRESETS: { id: AudioPreset; label: string; icon: string }[] = [
   { id: "normal", label: "Normal", icon: "✨" },
@@ -98,8 +99,9 @@ export const NowPlaying = React.memo(function NowPlaying({
       ? playerState.duration_seconds
       : current?.duration_seconds ?? 0
   );
+  const livePosition = usePlaybackPosition();
   const position = safePosition(
-    dragPosition ?? playerState?.position_seconds ?? 0,
+    dragPosition ?? livePosition,
     duration,
   );
   const [albumColor, setAlbumColor] = useState<string | null>(null);

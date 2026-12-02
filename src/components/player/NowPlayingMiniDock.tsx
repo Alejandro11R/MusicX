@@ -5,6 +5,7 @@ import { Slider } from "@/components/ui/slider";
 import { extractDominantColor } from "@/lib/album-color";
 import { formatDuration, safeDuration, safePosition } from "@/lib/playback";
 import type { PlayerState } from "@/lib/tauri";
+import { usePlaybackPosition } from "@/lib/playback-position";
 
 export interface NowPlayingMiniDockProps {
   playerState: PlayerState | null;
@@ -39,8 +40,9 @@ export const NowPlayingMiniDock = React.memo(function NowPlayingMiniDock({
       ? playerState.duration_seconds
       : current?.duration_seconds ?? 0
   );
+  const livePosition = usePlaybackPosition();
   const position = safePosition(
-    dragPosition ?? playerState?.position_seconds ?? 0,
+    dragPosition ?? livePosition,
     duration,
   );
   const [albumColor, setAlbumColor] = useState<string | null>(null);

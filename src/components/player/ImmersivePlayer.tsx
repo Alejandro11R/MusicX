@@ -41,6 +41,7 @@ import { LyricCardModal } from "../lyrics/LyricCardModal";
 import { LyricsOwnership, requestInView } from "../../lib/async-ownership";
 import type { ImmersiveCompactTab } from "../../lib/ux";
 import { cn } from "../../lib/utils";
+import { usePlaybackPosition } from "@/lib/playback-position";
 
 interface ImmersivePlayerProps {
   currentTrack: SearchResult | null;
@@ -137,7 +138,8 @@ export function ImmersivePlayer({
       ? playerState.duration_seconds
       : currentTrack?.duration_seconds ?? 0
   );
-  const rawPosition = dragPosition ?? playerState?.position_seconds ?? 0;
+  const livePosition = usePlaybackPosition();
+  const rawPosition = dragPosition ?? livePosition;
   const position = safePosition(rawPosition, duration);
   const remaining = Math.max(0, duration - position);
 
@@ -145,7 +147,7 @@ export function ImmersivePlayer({
   const speed = playerState?.speed ?? 1.0;
   const interpolatedTime = useLyricClock({
     isPlaying,
-    basePosition: playerState?.position_seconds ?? 0,
+    basePosition: livePosition,
     speed,
   });
 
@@ -814,14 +816,19 @@ export function ImmersivePlayer({
               )}
 
               {/* Modal de Creación de Lyric Card para compartir */}
-              <LyricCardModal
-                isOpen={showLyricCardModal}
-                onClose={() => setShowLyricCardModal(false)}
-                track={currentTrack}
-                lines={lines}
-                activeLineIndex={activeLineIndex}
-                palette={palette}
-              />
+              {/* Montado solo al abrirse: así la selección inicial parte de la
+                  línea actual (no de la que sonaba al abrir el inmersivo) y no
+                  se re-renderiza con el reloj de letras mientras está cerrado. */}
+              {showLyricCardModal && (
+                <LyricCardModal
+                  isOpen
+                  onClose={() => setShowLyricCardModal(false)}
+                  track={currentTrack}
+                  lines={lines}
+                  activeLineIndex={activeLineIndex}
+                  palette={palette}
+                />
+              )}
 
               {/* Botón flotante para reanudar el auto-scroll */}
               {isSynced && isUserScrolling && activeLineIndex >= 0 && (

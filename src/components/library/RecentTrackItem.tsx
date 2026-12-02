@@ -9,15 +9,16 @@ export interface RecentTrackItemProps {
   track: SearchResult;
   isPlaying: boolean;
   isLoading: boolean;
-  onClick: () => void;
-  onAddToQueue?: (e: React.MouseEvent) => void;
+  // Handlers estables (reciben el track) para que React.memo funcione.
+  onPlay: (track: SearchResult) => void;
+  onAddToQueue?: (track: SearchResult, e: React.MouseEvent) => void;
 }
 
 export const RecentTrackItem = React.memo(function RecentTrackItem({
   track,
   isPlaying,
   isLoading,
-  onClick,
+  onPlay,
   onAddToQueue,
 }: RecentTrackItemProps) {
   return (
@@ -32,7 +33,7 @@ export const RecentTrackItem = React.memo(function RecentTrackItem({
       <button
         type="button"
         className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left disabled:cursor-wait"
-        onClick={onClick}
+        onClick={() => onPlay(track)}
         disabled={isLoading}
       >
         <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-white/5 border border-white/10 shadow-sm flex items-center justify-center">
@@ -89,7 +90,7 @@ export const RecentTrackItem = React.memo(function RecentTrackItem({
           type="button"
           aria-label={`Añadir ${track.title} a la cola`}
           title="Añadir a la cola"
-          onClick={onAddToQueue}
+          onClick={(e) => onAddToQueue(track, e)}
           className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/10 text-white/75 opacity-60 transition-all hover:bg-teal-400/20 hover:text-teal-300 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
         >
           <Plus className="size-3.5" />

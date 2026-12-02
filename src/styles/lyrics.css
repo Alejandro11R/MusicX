@@ -31,6 +31,8 @@
   transition: opacity 800ms ease;
 }
 
+/* Sin filter: blur(): el degradado radial ya es suave y el blur se
+   recalculaba en cada fotograma de la animación. */
 .lyrics-aura-blob-1 {
   position: absolute;
   width: 60vw;
@@ -38,8 +40,7 @@
   top: -15%;
   left: -10%;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--palette-primary, rgba(99, 102, 241, 0.45)) 0%, transparent 65%);
-  filter: blur(55px);
+  background: radial-gradient(circle, var(--palette-primary, rgba(99, 102, 241, 0.45)) 0%, transparent 78%);
   will-change: transform;
   animation: auraFloat1 18s ease-in-out infinite alternate;
 }
@@ -51,8 +52,7 @@
   bottom: -15%;
   right: -10%;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--palette-secondary, rgba(168, 85, 247, 0.38)) 0%, transparent 65%);
-  filter: blur(60px);
+  background: radial-gradient(circle, var(--palette-secondary, rgba(168, 85, 247, 0.38)) 0%, transparent 78%);
   will-change: transform;
   animation: auraFloat2 22s ease-in-out infinite alternate;
 }
@@ -64,8 +64,7 @@
   top: 25%;
   right: 10%;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--palette-ambient, rgba(236, 72, 153, 0.28)) 0%, transparent 70%);
-  filter: blur(65px);
+  background: radial-gradient(circle, var(--palette-ambient, rgba(236, 72, 153, 0.28)) 0%, transparent 82%);
   will-change: transform;
   animation: auraFloat3 16s ease-in-out infinite alternate;
 }

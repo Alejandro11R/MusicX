@@ -1,5 +1,6 @@
 import React, {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useCallback,
@@ -65,7 +66,7 @@ import {
   addToQueue,
   removeFromQueue,
   clearQueue,
-  playQueueIndex,
+  playQueueItem,
   setAudioPreset,
   setSpeed,
   startFocus,
@@ -97,6 +98,7 @@ import {
   shouldShowTrayHint,
   markTrayHintSeen,
 } from "./lib/ux";
+import { playbackPosition, usePlaybackSelector } from "@/lib/playback-position";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const POLL_INTERVAL_MS = 5000; // Fallback polling every 5s
@@ -118,6 +120,11 @@ function App() {
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
   const playGenerationRef = useRef(0);
   const [playerState, setPlayerState] = useState<PlayerState | null>(null);
+  // Estado completo leído del backend: su posición es la autoritativa.
+  const applyPlayerState = useCallback((state: PlayerState) => {
+    playbackPosition.set(state.position_seconds);
+    setPlayerState(state);
+  }, []);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const [recentTracks, setRecentTracks] = useState<SearchResult[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -147,7 +154,7 @@ function App() {
   const requestLyrics = useCallback((load: () => Promise<LyricsDoc>, alive: () => boolean, trackId: string) =>
     lyricsOwner.current.request(load, alive, trackId), []);
   const readPlayerState = useCallback((authoritative = false) =>
-    lyricsOwner.current.readState(getState, setPlayerState, authoritative), []);
+    lyricsOwner.current.readState(getState, applyPlayerState, authoritative), []);
   useEffect(() => () => lyricsOwner.current.dispose(), []);
 
   // Desvanecimiento automático del Toast
@@ -279,10 +286,10 @@ function App() {
   const handleOrchestratorEvent = useCallback((event: OrchestratorEvent) => {
     switch (event.type) {
       case "Progress":
-        // Patch local: evita un round-trip IPC a 2 Hz. Mientras se arrastra el
-        // slider, NowPlaying ignora esto y usa `dragPosition`.
-        setPlayerState((prev) => {
-          if (!prev) return prev;
+        // La posición va a `playbackPosition` (fuera del estado de React) para
+        // que el tick de 2 Hz no re-renderice toda la app. Mientras se arrastra
+        // el slider, NowPlaying ignora esto y usa `dragPosition`.
+        {
           const guard = seekGuardRef.current;
           let position = event.data.position_seconds;
           if (guard) {
@@ -290,17 +297,19 @@ function App() {
               seekGuardRef.current = null;
             } else if (Math.abs(position - guard.target) > 1.5) {
               // mpv todavía reporta la posición anterior al seek.
-              position = prev.position_seconds;
+              position = playbackPosition.get();
             } else {
               seekGuardRef.current = null;
             }
           }
-          return {
-            ...prev,
-            position_seconds: position,
-            duration_seconds: event.data.duration_seconds,
-          };
-        });
+          playbackPosition.set(position);
+          const duration = event.data.duration_seconds;
+          setPlayerState((prev) =>
+            prev && prev.duration_seconds !== duration
+              ? { ...prev, duration_seconds: duration }
+              : prev,
+          );
+        }
         break;
       case "ConnectionChanged":
         setPlayerState((prev) =>
@@ -432,9 +441,9 @@ function App() {
   }, [isImmersiveOpen, isLyricsOpen, playerState?.current?.id, lyricsDoc]);
 
 
-  const handlePlayQueueIndex = useCallback(async (index: number) => {
+  const handlePlayQueueItem = useCallback(async (itemId: string) => {
     try {
-      await playQueueIndex(index);
+      await playQueueItem(itemId);
     } catch (err) {
       setError(String(err));
     }
@@ -478,6 +487,9 @@ function App() {
       await setAudioPreset(preset);
     } catch (err) {
       setError(String(err));
+      // mpv lo rechazó: el backend sigue informando el valor aplicado de
+      // verdad, así que se re-lee para quitar el resaltado optimista.
+      readPlayerState().catch(console.error);
     }
   }, []);
 
@@ -490,6 +502,9 @@ function App() {
       await setSpeed(nextSpeed);
     } catch (err) {
       setError(String(err));
+      // mpv lo rechazó: el backend sigue informando el valor aplicado de
+      // verdad, así que se re-lee para quitar el resaltado optimista.
+      readPlayerState().catch(console.error);
     }
   }, []);
 
@@ -617,6 +632,13 @@ function App() {
     }
   }
 
+  // Referencia estable a la última versión de handlePlay: las filas
+  // memoizadas la reciben sin re-renderizarse en cada tick de progreso.
+  const handlePlayRef = useRef<(track: SearchResult) => Promise<void>>(async () => {});
+  const playTrack = useCallback((track: SearchResult) => {
+    void handlePlayRef.current(track);
+  }, []);
+
   async function handlePlay(track: SearchResult) {
     // Cada clic invalida los anteriores: si A termina después de pedir B, A no
     // debe quitar el spinner de B ni mostrar su error.
@@ -635,6 +657,9 @@ function App() {
       if (isCurrent()) setLoadingTrackId(null);
     }
   }
+  useLayoutEffect(() => {
+    handlePlayRef.current = handlePlay;
+  });
 
   function handleSearchKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter") {
@@ -685,7 +710,7 @@ function App() {
       }
     } catch (err) {
       setError(String(err));
-      getState().then(setPlayerState).catch(console.error);
+      getState().then(applyPlayerState).catch(console.error);
     }
   }
 
@@ -699,7 +724,7 @@ function App() {
       await setLoop(next);
     } catch (err) {
       setError(String(err));
-      getState().then(setPlayerState).catch(console.error);
+      getState().then(applyPlayerState).catch(console.error);
     }
   }
 
@@ -708,6 +733,7 @@ function App() {
     seekGuardRef.current = null;
     try {
       await stop();
+      playbackPosition.set(0);
       setPlayerState((prev) =>
         prev
           ? { ...prev, status: "Stopped", current: null, position_seconds: 0 }
@@ -736,7 +762,7 @@ function App() {
       await setVolume(volume);
     } catch (err) {
       setError(String(err));
-      getState().then(setPlayerState).catch(console.error);
+      getState().then(applyPlayerState).catch(console.error);
     }
   }
 
@@ -751,7 +777,7 @@ function App() {
       await setVolume(next);
     } catch (err) {
       setError(String(err));
-      getState().then(setPlayerState).catch(console.error);
+      getState().then(applyPlayerState).catch(console.error);
     }
   }
 
@@ -761,14 +787,12 @@ function App() {
 
     seekGuardRef.current = { target, at: Date.now() };
     setDragPosition(null);
-    setPlayerState((prev) =>
-      prev ? { ...prev, position_seconds: target } : prev,
-    );
+    playbackPosition.set(target);
     try {
       await seek(target);
     } catch (err) {
       setError(String(err));
-      getState().then(setPlayerState).catch(console.error);
+      getState().then(applyPlayerState).catch(console.error);
     }
   }
 
@@ -776,7 +800,7 @@ function App() {
     const state = playerStateRef.current;
     if (!state?.current) return;
     const target = seekTarget(
-      state.position_seconds,
+      playbackPosition.get(),
       deltaSeconds,
       state.duration_seconds,
     );
@@ -792,16 +816,13 @@ function App() {
   const searchResults = useMemo(() => results, [results]);
   const recentTracksMemo = useMemo(() => recentTracks, [recentTracks]);
   const albumPalette = useAlbumPalette(playerState?.current?.thumbnail_url);
-  const currentHeroLyric = useMemo(() => {
+  // Selector: App solo se re-renderiza cuando cambia la línea, no a 2 Hz.
+  const currentHeroLyric = usePlaybackSelector((positionSeconds) => {
     const lines = lyricsDoc?.lines ?? [];
     if (!lines.length || !lyricsDoc?.synced) return null;
-    const idx = findActiveLineIndex(
-      lines,
-      playerState?.position_seconds ?? 0,
-      lyricsDoc?.offset_ms ?? 0,
-    );
+    const idx = findActiveLineIndex(lines, positionSeconds, lyricsDoc?.offset_ms ?? 0);
     return idx >= 0 && lines[idx]?.text?.trim() ? lines[idx].text : null;
-  }, [lyricsDoc, playerState?.position_seconds]);
+  });
 
   return (
     <main className="flex h-screen w-screen">
@@ -1039,7 +1060,7 @@ function App() {
                   <QueuePanel
                     queue={queue}
                     currentTrackId={playerState?.current?.id}
-                    onPlayItem={handlePlayQueueIndex}
+                    onPlayItem={handlePlayQueueItem}
                     onRemoveItem={handleRemoveFromQueue}
                     onClearQueue={handleClearQueue}
                     onClose={() => setIsQueueOpen(false)}
@@ -1100,9 +1121,10 @@ function App() {
                                   isSelected={index === selectedIndex}
                                   isPlaying={isCurrentTrackPlaying}
                                   isLoading={isCurrentItemLoading}
-                                  onClick={() => handlePlay(track)}
-                                  onAddToQueue={(e) => handleAddToQueue(track, e)}
-                                  onMouseEnter={() => setSelectedIndex(index)}
+                                  index={index}
+                                  onPlay={playTrack}
+                                  onAddToQueue={handleAddToQueue}
+                                  onHover={setSelectedIndex}
                                 />
                               );
                             })}
@@ -1194,8 +1216,8 @@ function App() {
                                   track={track}
                                   isPlaying={isCurrentTrackPlaying}
                                   isLoading={isCurrentItemLoading}
-                                  onClick={() => handlePlay(track)}
-                                  onAddToQueue={(e) => handleAddToQueue(track, e)}
+                                  onPlay={playTrack}
+                                  onAddToQueue={handleAddToQueue}
                                 />
                               );
                             })}
@@ -1268,7 +1290,6 @@ function App() {
                   currentTrack={playerState?.current ?? null}
                   lyricsDoc={lyricsDoc}
                   isLoading={isLyricsLoading}
-                  positionSeconds={playerState?.position_seconds ?? 0}
                   isPlaying={isPlaying}
                   speed={playerState?.speed ?? 1.0}
                   onClose={() => setIsLyricsOpen(false)}

@@ -26,12 +26,12 @@ import { useLyricClock } from "./useLyricClock";
 import { useLyricsScroll } from "./useLyricsScroll";
 import { LyricsOwnership, requestInView } from "../../lib/async-ownership";
 import { useAlbumPalette } from "../../lib/palette";
+import { usePlaybackPosition } from "@/lib/playback-position";
 
 interface LyricsPanelProps {
   currentTrack: SearchResult | null;
   lyricsDoc: LyricsDoc | null;
   isLoading: boolean;
-  positionSeconds: number;
   isPlaying: boolean;
   speed?: number;
   onClose: () => void;
@@ -43,7 +43,6 @@ export function LyricsPanel({
   currentTrack,
   lyricsDoc,
   isLoading: externalLoading,
-  positionSeconds,
   isPlaying,
   speed = 1.0,
   onClose,
@@ -74,7 +73,7 @@ export function LyricsPanel({
   // Reloj de alta precisión a 60 fps sincronizado con el reproductor
   const interpolatedTime = useLyricClock({
     isPlaying,
-    basePosition: positionSeconds,
+    basePosition: usePlaybackPosition(),
     speed,
   });
 

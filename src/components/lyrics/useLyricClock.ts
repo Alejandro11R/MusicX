@@ -16,17 +16,27 @@ interface LyricClockProps {
  */
 export function useLyricClock({ isPlaying, basePosition, speed = 1.0 }: LyricClockProps): number {
   const [position, setPosition] = useState(basePosition);
+  // Nueva posición base del backend: se adopta durante el render (patrón de
+  // React para ajustar estado al cambiar una prop). Hacerlo con setPosition en
+  // un efecto costaba un segundo render completo en cada tick de 2 Hz.
+  const [adoptedBase, setAdoptedBase] = useState(basePosition);
+  let current = position;
+  if (adoptedBase !== basePosition) {
+    setAdoptedBase(basePosition);
+    setPosition(basePosition);
+    current = basePosition;
+  }
   const basePosRef = useRef(basePosition);
   const baseTimeRef = useRef(performance.now());
   const lastPosRef = useRef(basePosition);
   const rafIdRef = useRef<number | null>(null);
 
   // Cada vez que llega una posición base desde el backend, sincronizamos el ancla
+  // del reloj (solo refs: el valor devuelto ya se ajustó durante el render).
   useEffect(() => {
     basePosRef.current = basePosition;
     baseTimeRef.current = performance.now();
     lastPosRef.current = basePosition;
-    setPosition(basePosition);
   }, [basePosition]);
 
   useEffect(() => {
@@ -83,5 +93,5 @@ export function useLyricClock({ isPlaying, basePosition, speed = 1.0 }: LyricClo
     };
   }, [isPlaying, speed]);
 
-  return position;
+  return current;
 }
