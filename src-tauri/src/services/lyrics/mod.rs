@@ -272,7 +272,9 @@ fn doc_from_parsed(
         source,
         synced: parsed.synced,
         instrumental: false,
-        offset_ms: parsed.offset_ms,
+        // El parser ya aplicó `[offset:]` a cada línea y palabra; si además se
+        // enviara aquí, el frontend lo sumaría al reloj y se aplicaría dos veces.
+        offset_ms: 0,
         lines: parsed.lines,
         title: parsed.title,
         artist: parsed.artist,
@@ -461,6 +463,15 @@ mod tests {
         assert_eq!(retry.track_id, "retry");
         assert_eq!(retry.lines[0].text, "Hello");
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn lrc_offset_is_applied_once() {
+        let parsed = parser::parse_lrc("[offset:-500]\n[00:01.00]Line\n");
+        let doc = doc_from_parsed(&request("t"), parsed, LyricsSource::LocalLrc);
+        // Ya horneado en las marcas de tiempo; el documento no debe repetirlo.
+        assert_eq!(doc.lines[0].time_ms, 500);
+        assert_eq!(doc.offset_ms, 0);
     }
 
     fn request(id: &str) -> LyricsRequest {

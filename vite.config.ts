@@ -33,7 +33,11 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      ignored: ["**/src-tauri/**", "**/.worktrees/**"],
     },
+  },
+  // Los worktrees de agentes (.worktrees/) tienen su propia copia de los tests.
+  test: {
+    exclude: ["**/node_modules/**", "**/dist/**", "**/.worktrees/**"],
   },
 }));

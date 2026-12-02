@@ -38,12 +38,19 @@ export function useLyricClock({ isPlaying, basePosition, speed = 1.0 }: LyricClo
       return;
     }
 
+    // Re-anclar al reanudar o cambiar de velocidad: el ancla anterior es de
+    // antes de la pausa, y medir desde ahí contaría el tiempo pausado como
+    // reproducido (la letra saltaba adelante hasta el siguiente tick real).
+    basePosRef.current = lastPosRef.current;
+    baseTimeRef.current = performance.now();
+
     let isDocumentVisible = !document.hidden;
 
     const handleVisibilityChange = () => {
       isDocumentVisible = !document.hidden;
       if (isDocumentVisible) {
         // Al regresar de estar oculto, reiniciamos ancla para no saltar tiempo
+        basePosRef.current = lastPosRef.current;
         baseTimeRef.current = performance.now();
       }
     };

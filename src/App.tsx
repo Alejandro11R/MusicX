@@ -103,6 +103,7 @@ import {
   type LyricsDoc,
   type LyricsEvent,
 } from "./lib/tauri";
+import { isBrowserAccelerator } from "./lib/keyboard";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const POLL_INTERVAL_MS = 5000; // Fallback polling every 5s
@@ -1166,6 +1167,7 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
+  const playGenerationRef = useRef(0);
   const [playerState, setPlayerState] = useState<PlayerState | null>(null);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const [recentTracks, setRecentTracks] = useState<SearchResult[]>([]);
@@ -1387,6 +1389,13 @@ function App() {
         readPlayerState().catch(console.error);
         break;
       case "TrackStarted":
+        // Recuperación del mismo stream (orchestrator recovery): el backend no
+        // pide letras otra vez, así que reiniciar aquí dejaba el spinner girando
+        // para siempre. Se conserva el estado de letras de esa pista.
+        if (lyricsOwner.current.matches(event.data.id)) {
+          readPlayerState().catch(console.error);
+          break;
+        }
         lyricsOwner.current.startTrack(event.data.id);
         lyricsAttemptedTrackIdRef.current = null;
         setLyricsDoc(null);
@@ -1607,6 +1616,19 @@ function App() {
     };
   }, []);
 
+  // Menú contextual del navegador (Recargar, Inspeccionar…) fuera de campos de
+  // texto: no aplica en la app. En desarrollo se deja para poder inspeccionar.
+  useEffect(() => {
+    if (!import.meta.env.PROD) return;
+    const onContextMenu = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA"].includes(t.tagName))) return;
+      e.preventDefault();
+    };
+    document.addEventListener("contextmenu", onContextMenu);
+    return () => document.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
   useEffect(() => {
     function handleGlobalKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -1616,6 +1638,35 @@ function App() {
           ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 
       const isSearchFocused = document.activeElement === searchInputRef.current;
+
+      // Atajos del navegador (WebView2 en Windows): recargar la página reiniciaría
+      // la interfaz mientras la música sigue; imprimir/buscar/guardar/navegar no
+      // tienen sentido en la app. Se bloquean siempre, incluso dentro de inputs.
+      if (isBrowserAccelerator(e)) {
+        e.preventDefault();
+        return;
+      }
+
+      // Composición IME en curso o tecla ya gestionada por un control (p. ej. el
+      // slider de volumen con flechas): no reinterpretarla como atajo global.
+      if (e.isComposing || e.defaultPrevented) return;
+
+      // Los atajos de una sola tecla no deben dispararse con modificadores
+      // (Ctrl+P = imprimir, no "pista anterior").
+      const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
+
+      // Con un botón/slider/enlace enfocado, Espacio/Enter/flechas son suyos.
+      const isInteractiveTarget =
+        target instanceof HTMLElement &&
+        !!target.closest(
+          'button, a[href], [role="button"], [role="slider"], [role="menuitem"], [role="option"], [role="tab"], summary',
+        );
+      if (
+        isInteractiveTarget &&
+        (e.key === " " || e.code === "Space" || e.key === "Enter" || e.key.startsWith("Arrow"))
+      ) {
+        return;
+      }
 
       // Al buscar desde Focus, volvemos a la biblioteca sin tocar el temporizador.
       const focusSearch = (select = false) => {
@@ -1664,6 +1715,8 @@ function App() {
       // Si el foco está en un elemento editable (como el buscador de letras o cualquier input),
       // no interceptar teclas de escritura (Espacio, N, P, Q, I, F, M, L, etc.)
       if (isEditableTarget) {
+        return;
+      } else if (hasModifier && !((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "q")) {
         return;
       } else if (!isSearchFocused && e.shiftKey && (e.key === "I" || e.key === "i")) {
         e.preventDefault();
@@ -1799,6 +1852,10 @@ function App() {
   }
 
   async function handlePlay(track: SearchResult) {
+    // Cada clic invalida los anteriores: si A termina después de pedir B, A no
+    // debe quitar el spinner de B ni mostrar su error.
+    const generation = ++playGenerationRef.current;
+    const isCurrent = () => generation === playGenerationRef.current;
     setError(null);
     setLoadingTrackId(track.id);
     setDragPosition(null);
@@ -1807,9 +1864,9 @@ function App() {
     try {
       await play(track);
     } catch (err) {
-      setError(String(err));
+      if (isCurrent()) setError(String(err));
     } finally {
-      setLoadingTrackId(null);
+      if (isCurrent()) setLoadingTrackId(null);
     }
   }
 

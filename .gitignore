@@ -26,3 +26,4 @@ src-tauri/target
 *.sln
 *.sw?
 src-tauri/binaries/
+.worktrees/
