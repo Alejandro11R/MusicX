@@ -11,6 +11,7 @@ import { Dialog } from "radix-ui";
 import {
   Clock,
   Heart,
+  History,
   Headphones,
   Link2,
   Loader2,
@@ -45,6 +46,7 @@ import { UpdateNotice } from "@/components/ui/UpdateNotice";
 import { FAVORITES_STORAGE_KEY, parseFavorites, toggleFavorite } from "@/lib/favorites";
 import { cn } from "@/lib/utils";
 import {
+  formatDuration,
   formatHealthDiagnostic,
   safePosition,
   seekTarget,
@@ -70,6 +72,10 @@ import {
   removeFromQueue,
   clearQueue,
   playQueueItem,
+  setRadio,
+  getLastSession,
+  resumeSession,
+  type LastSession,
   setAudioPreset,
   setSpeed,
   startFocus,
@@ -138,6 +144,8 @@ function App() {
     }
   });
   const [homeTab, setHomeTab] = useState<"recent" | "favorites">("recent");
+  // Última sesión guardada por el backend: se ofrece "Continuar" sin reproducir solo.
+  const [lastSession, setLastSession] = useState<LastSession | null>(null);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isLyricsOpen, setIsLyricsOpen] = useState(false);
@@ -234,6 +242,10 @@ function App() {
     } catch (e) {
       console.error("Error al cargar historial:", e);
     }
+
+    getLastSession()
+      .then(setLastSession)
+      .catch((e) => console.warn("No se pudo leer la última sesión:", e));
 
     // Cargar cola inicial y focus
     getQueue().then(setQueue).catch(console.error);
@@ -335,6 +347,9 @@ function App() {
         break;
       case "AudioPresetChanged":
         setPlayerState((prev) => (prev ? { ...prev, audio_preset: event.data } : prev));
+        break;
+      case "RadioChanged":
+        setPlayerState((prev) => (prev ? { ...prev, radio_enabled: event.data } : prev));
         break;
       case "SpeedChanged":
         setPlayerState((prev) => (prev ? { ...prev, speed: event.data } : prev));
@@ -605,6 +620,42 @@ function App() {
     }
   }, [favorites]);
   const favoriteIds = useMemo(() => new Set(favorites.map((t) => t.id)), [favorites]);
+
+  const handleToggleRadio = useCallback(async () => {
+    const next = !(playerStateRef.current?.radio_enabled ?? false);
+    setPlayerState((prev) => (prev ? { ...prev, radio_enabled: next } : prev));
+    try {
+      await setRadio(next);
+      setToast({
+        id: `radio-${Date.now()}`,
+        text: next ? "Radio activada" : "Radio desactivada",
+      });
+    } catch (err) {
+      setError(String(err));
+      readPlayerState().catch(console.error);
+    }
+  }, [readPlayerState]);
+
+  // En cuanto suena algo, la tarjeta "Continuar" deja de tener sentido.
+  useEffect(() => {
+    if (playerState?.current) setLastSession(null);
+  }, [playerState?.current]);
+
+  async function handleResumeSession() {
+    const session = lastSession;
+    if (!session) return;
+    setError(null);
+    setLoadingTrackId(session.track.id);
+    try {
+      await resumeSession();
+      saveToRecent(session.track);
+      setLastSession(null);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingTrackId(null);
+    }
+  }
 
   function clearRecent() {
     setRecentTracks([]);
@@ -1091,6 +1142,8 @@ function App() {
                     onRemoveItem={handleRemoveFromQueue}
                     onClearQueue={handleClearQueue}
                     onClose={() => setIsQueueOpen(false)}
+                    radioEnabled={playerState?.radio_enabled ?? false}
+                    onToggleRadio={handleToggleRadio}
                   />
                 ) : (
                   <>
@@ -1217,6 +1270,46 @@ function App() {
                         isFavorite={favoriteIds.has(playerState.current.id)}
                         onToggleFavorite={handleToggleFavorite}
                       />
+                    )}
+
+                    {/* Continuar la última sesión (no se reproduce sola al abrir) */}
+                    {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && lastSession && (
+                      <div className="flex shrink-0 items-center gap-3 rounded-2xl border border-teal-400/25 bg-teal-400/[0.06] p-2.5 animate-in fade-in duration-200">
+                        <div className="relative size-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-white/5 flex items-center justify-center">
+                          {lastSession.track.thumbnail_url ? (
+                            <img src={lastSession.track.thumbnail_url} alt="" className="size-full object-cover" />
+                          ) : (
+                            <History className="size-4 text-teal-300" />
+                          )}
+                        </div>
+                        <div className="flex min-w-0 flex-1 flex-col">
+                          <span className="text-[11px] font-medium text-teal-300">Última sesión</span>
+                          <span className="truncate text-xs font-medium text-white/90" title={lastSession.track.title}>
+                            {lastSession.track.title}
+                          </span>
+                          {lastSession.position_seconds >= 5 && (
+                            <span className="text-[11px] text-white/65">
+                              en {formatDuration(lastSession.position_seconds)}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleResumeSession}
+                          disabled={loadingTrackId !== null}
+                          className="shrink-0 rounded-full bg-white px-3 py-1.5 text-xs font-semibold text-black transition-all hover:bg-white/90 active:scale-95 disabled:opacity-60 cursor-pointer"
+                        >
+                          Continuar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLastSession(null)}
+                          aria-label="Descartar la última sesión"
+                          className="shrink-0 rounded-full p-1 text-white/60 hover:text-white transition-colors cursor-pointer"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
                     )}
 
                     {/* Historial Reciente (cuando no hay búsqueda activa) */}
@@ -1472,6 +1565,7 @@ function App() {
         onToggleLyrics={handleToggleLyrics}
         isLyricsOpen={isLyricsOpen}
         onToggleQueue={() => setIsQueueOpen((prev) => !prev)}
+        onToggleRadio={handleToggleRadio}
         onFocusSearch={() => {
           if (isFocusView) setIsFocusView(false);
           window.setTimeout(() => searchInputRef.current?.focus(), 0);

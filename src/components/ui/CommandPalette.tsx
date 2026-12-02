@@ -44,6 +44,7 @@ export interface CommandPaletteProps {
   onToggleLyrics?: () => void;
   isLyricsOpen?: boolean;
   onToggleQueue: () => void;
+  onToggleRadio?: () => void;
   onFocusSearch?: () => void;
   isMac?: boolean;
   recentTracks: SearchResult[];
@@ -146,6 +147,7 @@ export function CommandPalette({
   onToggleLyrics,
   isLyricsOpen,
   onToggleQueue,
+  onToggleRadio,
   onFocusSearch,
   isMac = false,
   recentTracks,
@@ -173,6 +175,19 @@ export function CommandPalette({
         icon: isPlaying ? Pause : Play,
         execute: onTogglePlayback,
       },
+      ...(onToggleRadio
+        ? [
+            {
+              id: "toggle-radio",
+              category: "Comandos de Reproducción" as const,
+              label: playerState?.radio_enabled ? "Desactivar radio infinita" : "Activar radio infinita",
+              description: "Al acabarse la cola, seguir con canciones parecidas",
+              keywords: "radio infinita mix autoplay parecidas continuar",
+              icon: Radio,
+              execute: onToggleRadio,
+            },
+          ]
+        : []),
       {
         id: "next-track",
         category: "Comandos de Reproducción",
@@ -320,6 +335,7 @@ export function CommandPalette({
     isLyricsOpen,
     commandShortcut,
     playerState?.audio_preset,
+    playerState?.radio_enabled,
     recentTracks,
     onTogglePlayback,
     onNext,
@@ -331,6 +347,7 @@ export function CommandPalette({
     onToggleImmersive,
     onToggleFocus,
     onToggleQueue,
+    onToggleRadio,
     onFocusSearch,
     onClose,
     onSelectPreset,

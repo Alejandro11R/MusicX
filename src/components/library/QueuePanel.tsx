@@ -1,5 +1,5 @@
 import React from "react";
-import { ListMusic, X } from "lucide-react";
+import { ListMusic, Radio, X } from "lucide-react";
 import { EqualizerBars } from "@/components/ui/EqualizerBars";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { formatDuration } from "@/lib/playback";
@@ -14,6 +14,9 @@ export interface QueuePanelProps {
   onRemoveItem: (id: string, e: React.MouseEvent) => void;
   onClearQueue: () => void;
   onClose: () => void;
+  /** Radio infinita: al acabarse la cola, añade canciones parecidas. */
+  radioEnabled?: boolean;
+  onToggleRadio?: () => void;
 }
 
 export const QueuePanel = React.memo(function QueuePanel({
@@ -23,6 +26,8 @@ export const QueuePanel = React.memo(function QueuePanel({
   onRemoveItem,
   onClearQueue,
   onClose,
+  radioEnabled = false,
+  onToggleRadio,
 }: QueuePanelProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 p-1">
@@ -32,6 +37,27 @@ export const QueuePanel = React.memo(function QueuePanel({
           Cola de reproducción ({queue.length})
         </span>
         <div className="flex items-center gap-2">
+          {onToggleRadio && (
+            <button
+              type="button"
+              onClick={onToggleRadio}
+              aria-pressed={radioEnabled}
+              title={
+                radioEnabled
+                  ? "Radio activa: al acabarse la cola sigue con canciones parecidas"
+                  : "Activar radio: al acabarse la cola sigue con canciones parecidas"
+              }
+              className={cn(
+                "flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                radioEnabled
+                  ? "border-teal-400/40 bg-teal-400/15 text-teal-200"
+                  : "border-white/10 text-white/70 hover:text-white hover:bg-white/10",
+              )}
+            >
+              <Radio className="size-3" />
+              Radio
+            </button>
+          )}
           {queue.length > 0 && (
             <button
               type="button"
@@ -57,7 +83,11 @@ export const QueuePanel = React.memo(function QueuePanel({
             <ListMusic className="size-5" />
           </div>
           <p className="text-xs text-white/75">La cola está vacía</p>
-          <p className="text-[11px] text-white/60">Usa el botón + en cualquier canción para encolarla</p>
+          <p className="text-[11px] text-white/60">
+            {radioEnabled
+              ? "La radio añadirá canciones parecidas cuando termine la actual"
+              : "Usa el botón + en cualquier canción para encolarla"}
+          </p>
         </div>
       ) : (
         <ScrollArea className="min-h-0 flex-1 pr-1">
