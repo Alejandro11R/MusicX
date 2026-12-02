@@ -56,6 +56,9 @@ pub fn run() {
             app.manage(orchestrator.clone());
             tracing::info!("PlayerOrchestrator initialized");
 
+            #[cfg(any(target_os = "linux", windows))]
+            services::media_controls::start(app.handle(), orchestrator.clone());
+
             let focus = services::focus::FocusEngine::new(orchestrator.clone());
             app.manage(focus.clone());
             tracing::info!("FocusEngine initialized");
@@ -256,6 +259,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            #[cfg(any(target_os = "linux", windows))]
+            services::media_controls::shutdown(app_handle);
+
             // Bloqueante: si solo spawneamos, el runtime puede apagarse antes
             // de que mpv reciba el shutdown y quedaría un proceso huérfano.
             if let Some(orchestrator) = app_handle.try_state::<Arc<PlayerOrchestrator>>() {

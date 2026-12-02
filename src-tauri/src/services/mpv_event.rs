@@ -513,15 +513,7 @@ impl MpvPlayer {
             .arg(ipc_arg);
 
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-
-        if !cfg!(test) {
-            if Path::new("/usr/lib/mpv-mpris/mpris.so").exists() {
-                cmd.arg("--script=/usr/lib/mpv-mpris/mpris.so");
-            } else if Path::new("/etc/mpv/scripts/mpris.so").exists() {
-                cmd.arg("--script=/etc/mpv/scripts/mpris.so");
-            }
-        }
+        cmd.arg("--media-controls=no").creation_flags(0x0800_0000);
 
         cmd.kill_on_drop(true);
         crate::services::win_job::spawn(&mut cmd).map_err(CadenceError::MpvSpawn)
