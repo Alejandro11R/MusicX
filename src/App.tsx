@@ -104,6 +104,7 @@ import {
   type LyricsEvent,
 } from "./lib/tauri";
 
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const POLL_INTERVAL_MS = 5000; // Fallback polling every 5s
 const RECENT_STORAGE_KEY = "cadence_recent_tracks";
 // Tras un seek, ignoramos los `Progress` que aún traen la posición vieja
@@ -287,16 +288,18 @@ const SearchResultItem = React.memo(function SearchResultItem({
   onMouseEnter,
 }: SearchResultItemProps) {
   return (
-    <li>
+    <li
+      className={cn(
+        "group relative flex w-full items-center gap-2 rounded-xl p-2 transition-all duration-200",
+        "bg-white/[0.02] hover:bg-white/[0.08] border border-transparent hover:border-white/10",
+        isSelected && "bg-white/[0.09] border-white/15",
+        isPlaying &&
+          "bg-teal-500/10 border-teal-500/30 shadow-[0_0_15px_-3px_rgba(45,212,191,0.2)]",
+      )}
+    >
       <button
         type="button"
-        className={cn(
-          "group relative flex w-full items-center gap-3 rounded-xl p-2 text-left transition-all duration-200",
-          "bg-white/[0.02] hover:bg-white/[0.08] border border-transparent hover:border-white/10",
-          isSelected && "bg-white/[0.09] border-white/15",
-          isPlaying &&
-            "bg-teal-500/10 border-teal-500/30 shadow-[0_0_15px_-3px_rgba(45,212,191,0.2)]",
-        )}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left disabled:cursor-wait"
         onClick={onClick}
         onMouseEnter={onMouseEnter}
         disabled={isLoading}
@@ -344,25 +347,19 @@ const SearchResultItem = React.memo(function SearchResultItem({
           <span className="text-[11px] tabular-nums text-white/40">
             {formatDuration(track.duration_seconds)}
           </span>
-          {onAddToQueue && (
-            <div
-              role="button"
-              tabIndex={0}
-              className="opacity-0 group-hover:opacity-100 p-1 rounded-md bg-white/10 hover:bg-teal-400/20 hover:text-teal-300 text-white/70 transition-all cursor-pointer"
-              title="Añadir a la cola"
-              onClick={onAddToQueue}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.stopPropagation();
-                  onAddToQueue(e as unknown as React.MouseEvent);
-                }
-              }}
-            >
-              <Plus className="size-3.5" />
-            </div>
-          )}
         </div>
       </button>
+      {onAddToQueue && (
+        <button
+          type="button"
+          aria-label={`Añadir ${track.title} a la cola`}
+          title="Añadir a la cola"
+          onClick={onAddToQueue}
+          className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/10 text-white/75 opacity-60 transition-all hover:bg-teal-400/20 hover:text-teal-300 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
+        >
+          <Plus className="size-3.5" />
+        </button>
+      )}
     </li>
   );
 });
@@ -383,15 +380,17 @@ const RecentTrackItem = React.memo(function RecentTrackItem({
   onAddToQueue,
 }: RecentTrackItemProps) {
   return (
-    <li>
+    <li
+      className={cn(
+        "group relative flex w-full items-center gap-2 rounded-xl p-2 transition-all duration-200",
+        "bg-white/[0.02] hover:bg-white/[0.08] border border-transparent hover:border-white/10",
+        isPlaying &&
+          "bg-teal-500/10 border-teal-500/30 shadow-[0_0_15px_-3px_rgba(45,212,191,0.2)]",
+      )}
+    >
       <button
         type="button"
-        className={cn(
-          "group relative flex w-full items-center gap-3 rounded-xl p-2 text-left transition-all duration-200",
-          "bg-white/[0.02] hover:bg-white/[0.08] border border-transparent hover:border-white/10",
-          isPlaying &&
-            "bg-teal-500/10 border-teal-500/30 shadow-[0_0_15px_-3px_rgba(45,212,191,0.2)]",
-        )}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left disabled:cursor-wait"
         onClick={onClick}
         disabled={isLoading}
       >
@@ -438,25 +437,19 @@ const RecentTrackItem = React.memo(function RecentTrackItem({
           <span className="text-[11px] tabular-nums text-white/40">
             {formatDuration(track.duration_seconds)}
           </span>
-          {onAddToQueue && (
-            <div
-              role="button"
-              tabIndex={0}
-              className="opacity-0 group-hover:opacity-100 p-1 rounded-md bg-white/10 hover:bg-teal-400/20 hover:text-teal-300 text-white/70 transition-all cursor-pointer"
-              title="Añadir a la cola"
-              onClick={onAddToQueue}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.stopPropagation();
-                  onAddToQueue(e as unknown as React.MouseEvent);
-                }
-              }}
-            >
-              <Plus className="size-3.5" />
-            </div>
-          )}
         </div>
       </button>
+      {onAddToQueue && (
+        <button
+          type="button"
+          aria-label={`Añadir ${track.title} a la cola`}
+          title="Añadir a la cola"
+          onClick={onAddToQueue}
+          className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/10 text-white/75 opacity-60 transition-all hover:bg-teal-400/20 hover:text-teal-300 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
+        >
+          <Plus className="size-3.5" />
+        </button>
+      )}
     </li>
   );
 });
@@ -689,10 +682,11 @@ const NowPlaying = React.memo(function NowPlaying({
 
       {current && (
         <>
-          {/* Fila 1: Info Canción (Izquierda) + Controles Principales (Centro) + Utilidades & Volumen (Derecha) */}
-          <div className="flex items-center justify-between gap-3">
+          {/* Ventana estrecha (<640px): 2 filas → [info · utilidades] / [transporte · volumen].
+              Ventana ancha: 1 fila → info · transporte · utilidades · volumen. */}
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
             {/* Info de la pista */}
-            <div className="flex items-center gap-2.5 min-w-0 max-w-[42%] sm:max-w-[34%]">
+            <div className="order-1 flex items-center gap-2.5 min-w-0 flex-1 sm:flex-none sm:max-w-[34%]">
               <SpecularRing
                 className="size-9 sm:size-10 shrink-0 cursor-pointer hover:scale-105 active:scale-95 transition-transform"
                 onClick={onOpenImmersive}
@@ -739,20 +733,23 @@ const NowPlaying = React.memo(function NowPlaying({
                       animation: isPlaying ? "pulse 2s infinite" : undefined,
                     }}
                   />
-                  <p className="truncate text-xs font-semibold text-white/95">
+                  <p className="truncate text-xs font-semibold text-white/95" title={current.title}>
                     {current.title}
                   </p>
                 </div>
                 {current.artist && (
-                  <p className="truncate pl-3 text-[10px] text-white/60">
+                  <p className="truncate pl-3 text-[11px] text-white/70" title={current.artist}>
                     {current.artist}
                   </p>
                 )}
               </div>
             </div>
 
+            {/* Salto de fila solo en ventana estrecha */}
+            <div className="order-3 basis-full h-0 sm:hidden" aria-hidden="true" />
+
             {/* Controles Principales de Transporte */}
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="order-4 flex flex-1 items-center justify-center gap-1.5 shrink-0 sm:order-2 sm:flex-none sm:gap-1.5">
               <GlassButton
                 variant="ghost"
                 size="sm"
@@ -760,7 +757,6 @@ const NowPlaying = React.memo(function NowPlaying({
                 title={isLooping ? "Bucle activo (L)" : "Bucle inactivo (L)"}
                 onClick={onToggleLoop}
                 className={cn(
-                  "hidden xs:flex",
                   isLooping
                     ? "bg-teal-400/20 text-teal-300 border-teal-400/40 shadow-[0_0_12px_rgba(45,212,191,0.3)]"
                     : "border-white/5 hover:bg-white/[0.1] hover:text-white",
@@ -808,14 +804,14 @@ const NowPlaying = React.memo(function NowPlaying({
                 aria-label="Detener"
                 title="Detener"
                 onClick={onStop}
-                className="hidden sm:flex border-white/5 hover:bg-white/[0.1] hover:text-white"
+                className="border-white/5 hover:bg-white/[0.1] hover:text-white"
               >
                 <Square className="size-3 fill-current" />
               </GlassButton>
             </div>
 
-            {/* Utilidades y Control de Volumen */}
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 justify-end">
+            {/* Utilidades */}
+            <div className="order-2 flex items-center gap-1 sm:gap-1.5 shrink-0 justify-end sm:order-3">
               <GlassButton
                 variant="ghost"
                 size="sm"
@@ -879,8 +875,10 @@ const NowPlaying = React.memo(function NowPlaying({
                 </GlassButton>
               )}
 
-              {/* Volumen compacto */}
-              <div className="hidden sm:flex items-center gap-1 pl-1 border-l border-white/10">
+            </div>
+
+            {/* Volumen: siempre visible (antes se ocultaba por debajo de 640px y la ventana mide 430) */}
+            <div className="order-5 flex items-center gap-1 pl-1 shrink-0 sm:order-4 sm:border-l sm:border-white/10">
                 <button
                   type="button"
                   onClick={onToggleMute}
@@ -907,7 +905,6 @@ const NowPlaying = React.memo(function NowPlaying({
                     aria-valuetext={`${volume}%`}
                   />
                 </div>
-              </div>
             </div>
           </div>
 
@@ -2044,11 +2041,11 @@ function App() {
   }, [lyricsDoc, playerState?.position_seconds]);
 
   return (
-    <main className="flex h-screen w-screen p-2.5">
+    <main className="flex h-screen w-screen">
       <MeshBackground playing={isPlaying} palette={albumPalette} />
-      <GlassPanel pressed={false} className="relative flex h-full w-full flex-col gap-3 rounded-[24px] p-4 overflow-hidden">
+      <GlassPanel pressed={false} className="relative flex h-full w-full flex-col gap-3 rounded-none border-0 px-4 pt-2 pb-4 overflow-hidden">
         {isDragOver && (
-          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 backdrop-blur-md rounded-[24px] border-2 border-dashed border-teal-400 select-none animate-in fade-in duration-150">
+          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 backdrop-blur-md border-2 border-dashed border-teal-400 select-none animate-in fade-in duration-150">
             <Headphones className="size-12 text-teal-300 animate-bounce" />
             <div className="text-center">
               <p className="text-sm font-semibold text-white">Suelta canciones aquí</p>
@@ -2086,11 +2083,11 @@ function App() {
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/5 hover:bg-white/10 active:scale-95 border border-white/10 text-[11px] font-medium text-white/70 hover:text-white transition-all cursor-pointer"
-              title="Abrir Command Center (Cmd+K / Ctrl+K)"
+              title={IS_MAC ? "Abrir comandos (⌘K)" : "Abrir comandos (Ctrl+K)"}
             >
               <Sparkles className="size-3 text-teal-300" />
               <span className="hidden sm:inline">Comandos</span>
-              <kbd className="text-[9px] font-mono opacity-50 border border-white/20 rounded px-1">⌘K</kbd>
+              <kbd className="hidden min-[460px]:inline text-[10px] font-mono opacity-70 border border-white/20 rounded px-1">{IS_MAC ? "⌘K" : "Ctrl+K"}</kbd>
             </button>
 
             <button
@@ -2117,20 +2114,33 @@ function App() {
             onPause={handlePauseFocus}
           />
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 shrink-0">
             <GlassButton
               variant="ghost"
               size="sm"
-              aria-label={isMaximized ? "Restaurar ventana" : "Maximizar a Split View"}
-              title={isMaximized ? "Restaurar (Compacto)" : "Maximizar (Apple Music Split View)"}
+              aria-label="Minimizar"
+              title="Minimizar"
+              onClick={() => getCurrentWindow().minimize().catch(console.error)}
+            >
+              <Minus className="size-3" />
+            </GlassButton>
+            <GlassButton
+              variant="ghost"
+              size="sm"
+              aria-label={isMaximized ? "Restaurar ventana" : "Maximizar"}
+              title={isMaximized ? "Restaurar" : "Maximizar"}
               onClick={handleToggleMaximize}
             >
               <Maximize2 className="size-3" />
             </GlassButton>
-            <GlassButton variant="ghost" size="sm" aria-label="Minimizar" onClick={() => getCurrentWindow().minimize()}>
-              <Minus className="size-3" />
-            </GlassButton>
-            <GlassButton variant="ghost" size="sm" aria-label="Ocultar" onClick={() => getCurrentWindow().hide()}>
+            <GlassButton
+              variant="ghost"
+              size="sm"
+              aria-label="Ocultar en la bandeja (la música sigue sonando)"
+              title="Ocultar en la bandeja — la música sigue sonando. Para salir: clic derecho en el icono de la bandeja → Salir"
+              className="hover:bg-rose-500/70 hover:text-white"
+              onClick={() => getCurrentWindow().hide().catch(console.error)}
+            >
               <X className="size-3" />
             </GlassButton>
           </div>

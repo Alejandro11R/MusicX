@@ -18,7 +18,10 @@
         "minWidth": 360,
         "minHeight": 440,
         "center": true,
-        "transparent": true
+        "decorations": false,
+        "transparent": false,
+        "shadow": true,
+        "backgroundColor": "#090c14"
       }
     ],
     "security": {

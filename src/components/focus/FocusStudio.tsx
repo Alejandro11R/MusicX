@@ -821,7 +821,7 @@ export const FocusWidget = React.memo(function FocusWidget({
 
         <span
           className={cn(
-            "font-medium",
+            "hidden font-medium min-[460px]:inline",
             isBreak
               ? "text-amber-100/90"
               : isRunning
