@@ -6,7 +6,7 @@ use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tokio::time::sleep;
 
 use crate::errors::CadenceError;
-use crate::models::player_state::{PlaybackStatus, PlayerState};
+use crate::models::player_state::{AudioPreset, PlaybackStatus, PlayerState};
 use crate::models::search_result::SearchResult;
 use crate::services::mpv_event::{MpvEvent, MpvPlayer, MpvStatus};
 use crate::services::yt_dlp::YtDlpService;
@@ -232,8 +232,11 @@ pub struct PlayerOrchestrator {
     loaded_intent: AtomicU64,
     effects: Mutex<()>,
     queue_id_counter: AtomicU64,
-    desired_audio_preset: RwLock<crate::models::player_state::AudioPreset>,
+    // Desired settings are retained for restoration even if an IPC command fails.
+    desired_audio_preset: RwLock<AudioPreset>,
     desired_speed: AtomicU64,
+    applied_audio_preset: RwLock<AudioPreset>,
+    applied_speed: AtomicU64,
     mpv_events: broadcast::Receiver<MpvEvent>,
     _mpv_status_rx: watch::Receiver<MpvStatus>,
     lyrics: Option<Arc<crate::services::lyrics::LyricsService>>,
@@ -278,8 +281,10 @@ impl PlayerOrchestrator {
             loaded_intent: AtomicU64::new(0),
             effects: Mutex::new(()),
             queue_id_counter: AtomicU64::new(1),
-            desired_audio_preset: RwLock::new(crate::models::player_state::AudioPreset::Normal),
+            desired_audio_preset: RwLock::new(AudioPreset::Normal),
             desired_speed: AtomicU64::new(1.0f64.to_bits()),
+            applied_audio_preset: RwLock::new(AudioPreset::Normal),
+            applied_speed: AtomicU64::new(1.0f64.to_bits()),
             mpv_events,
             _mpv_status_rx: mpv_status_rx,
             lyrics,
@@ -370,6 +375,10 @@ impl PlayerOrchestrator {
                     .await;
             }
             Disconnected => {
+                // The supervisor replaces mpv after losing the connection.
+                let _effects = self.effects.lock().await;
+                *self.applied_audio_preset.write().await = AudioPreset::Normal;
+                store_f64(&self.applied_speed, 1.0);
                 let _ = self
                     .event_tx
                     .send(OrchestratorEvent::ConnectionChanged { connected: false });
@@ -606,10 +615,18 @@ impl PlayerOrchestrator {
             .set_loop(self.desired_loop.load(Ordering::SeqCst))
             .await?;
         let preset = *self.desired_audio_preset.read().await;
-        let _ = self.apply_preset_filter(preset).await;
+        if self.apply_preset_filter(preset).await.is_ok() && preset != self.get_audio_preset().await
+        {
+            self.publish_audio_preset(preset).await;
+        }
         let speed = load_f64(&self.desired_speed);
-        if (speed - 1.0).abs() > f64::EPSILON {
-            let _ = self.controller.set_speed(speed).await;
+        let applied_speed = self.get_speed();
+        if speed.is_finite()
+            && (speed != 1.0 || applied_speed != 1.0)
+            && self.controller.set_speed(speed).await.is_ok()
+            && speed != applied_speed
+        {
+            self.publish_speed(speed);
         }
         Ok(())
     }
@@ -1092,6 +1109,17 @@ impl PlayerOrchestrator {
         self.play_entry(track.track, Some(track.id)).await
     }
 
+    pub async fn play_queue_item(&self, id: &str) -> Result<(), CadenceError> {
+        let item = {
+            let queue = self.queue.read().await;
+            queue.iter().find(|item| item.id == id).cloned()
+        }
+        .ok_or_else(|| CadenceError::QueueError {
+            message: "This queue item is no longer in the queue.".into(),
+        })?;
+        self.play_entry(item.track, Some(item.id)).await
+    }
+
     /// Obtiene estado completo para el frontend.
     pub async fn get_state(&self) -> PlayerState {
         let mpv_status = self.controller.status();
@@ -1125,44 +1153,49 @@ impl PlayerOrchestrator {
             volume: load_f64(&self.desired_volume),
             looping: self.desired_loop.load(Ordering::SeqCst),
             connected: mpv_status.connected,
-            audio_preset: *self.desired_audio_preset.read().await,
-            speed: load_f64(&self.desired_speed),
+            audio_preset: self.get_audio_preset().await,
+            speed: self.get_speed(),
         }
     }
 
-    pub async fn set_audio_preset(
-        &self,
-        preset: crate::models::player_state::AudioPreset,
-    ) -> Result<(), CadenceError> {
+    pub async fn set_audio_preset(&self, preset: AudioPreset) -> Result<(), CadenceError> {
+        let _effects = self.effects.lock().await;
         *self.desired_audio_preset.write().await = preset;
         self.apply_preset_filter(preset).await?;
+        self.publish_audio_preset(preset).await;
+        Ok(())
+    }
+
+    async fn publish_audio_preset(&self, preset: AudioPreset) {
+        *self.applied_audio_preset.write().await = preset;
         let _ = self
             .event_tx
             .send(OrchestratorEvent::AudioPresetChanged(preset));
-        Ok(())
     }
 
     pub async fn set_speed(&self, speed: f64) -> Result<(), CadenceError> {
         let speed = speed.clamp(0.5, 2.0);
+        let _effects = self.effects.lock().await;
         store_f64(&self.desired_speed, speed);
         self.controller.set_speed(speed).await?;
-        let _ = self.event_tx.send(OrchestratorEvent::SpeedChanged(speed));
+        self.publish_speed(speed);
         Ok(())
     }
 
-    pub async fn get_audio_preset(&self) -> crate::models::player_state::AudioPreset {
-        *self.desired_audio_preset.read().await
+    fn publish_speed(&self, speed: f64) {
+        store_f64(&self.applied_speed, speed);
+        let _ = self.event_tx.send(OrchestratorEvent::SpeedChanged(speed));
+    }
+
+    pub async fn get_audio_preset(&self) -> AudioPreset {
+        *self.applied_audio_preset.read().await
     }
 
     pub fn get_speed(&self) -> f64 {
-        load_f64(&self.desired_speed)
+        load_f64(&self.applied_speed)
     }
 
-    async fn apply_preset_filter(
-        &self,
-        preset: crate::models::player_state::AudioPreset,
-    ) -> Result<(), CadenceError> {
-        use crate::models::player_state::AudioPreset;
+    async fn apply_preset_filter(&self, preset: AudioPreset) -> Result<(), CadenceError> {
         let filter = match preset {
             AudioPreset::Normal => "",
             AudioPreset::Lofi => "lavfi=[highpass=f=200,lowpass=f=4000]",
@@ -1457,7 +1490,11 @@ mod tests {
     }
 
     fn fixture() -> Arc<PlayerOrchestrator> {
-        let mpv = Arc::new(MpvPlayer::fake());
+        fixture_with_mpv(MpvPlayer::fake())
+    }
+
+    fn fixture_with_mpv(mpv: MpvPlayer) -> Arc<PlayerOrchestrator> {
+        let mpv = Arc::new(mpv);
         Arc::new(PlayerOrchestrator::new(
             PlaybackController::new(mpv.clone()),
             TrackResolver::new(Arc::new(YtDlpService::new())),
@@ -1489,6 +1526,29 @@ mod tests {
         assert_eq!(player.get_state().await.current.unwrap().title, "third");
         player.previous().await.unwrap();
         assert_eq!(player.get_state().await.current.unwrap().title, "second");
+    }
+
+    #[tokio::test]
+    async fn queue_item_id_survives_index_shifts_and_rejects_a_removed_entry() {
+        let player = fixture();
+        let preceding = player.add_to_queue(track("preceding")).await;
+        player.add_to_queue(track("duplicate")).await;
+        let selected = player.add_to_queue(track("selected")).await;
+        player.add_to_queue(track("successor")).await;
+        assert!(player.remove_from_queue(&preceding.id).await);
+
+        player.play_queue_item(&selected.id).await.unwrap();
+        assert_eq!(player.get_state().await.current.unwrap().title, "selected");
+        player.next().await.unwrap();
+        assert_eq!(player.get_state().await.current.unwrap().title, "successor");
+
+        assert!(player.remove_from_queue(&selected.id).await);
+        let mut events = player.subscribe_events();
+        let error = player.play_queue_item(&selected.id).await.unwrap_err();
+        assert!(matches!(error, CadenceError::QueueError { message }
+            if message == "This queue item is no longer in the queue."));
+        assert!(events.try_recv().is_err());
+        assert_eq!(player.get_state().await.current.unwrap().title, "successor");
     }
 
     #[tokio::test]
@@ -1654,7 +1714,6 @@ mod tests {
 
     #[tokio::test]
     async fn playback_preserves_output_preferences_and_previous_restart() {
-        use crate::models::player_state::AudioPreset;
         let player = fixture();
         player.set_volume(37.0).await.unwrap();
         player.set_loop(true).await.unwrap();
@@ -1675,6 +1734,96 @@ mod tests {
         assert!(state.looping);
         assert_eq!(state.speed, 1.25);
         assert_eq!(state.audio_preset, AudioPreset::BassBoost);
+    }
+
+    #[tokio::test]
+    async fn audio_state_and_events_follow_mpv_acknowledgements() {
+        let (mpv, mut commands) = MpvPlayer::controlled_fake();
+        let player = fixture_with_mpv(mpv);
+        let mut events = player.subscribe_events();
+        for (preset, speed, accept) in [
+            (AudioPreset::BassBoost, 1.25, true),
+            (AudioPreset::Lofi, 0.8, false),
+        ] {
+            let previous = player.get_state().await;
+            let change = async {
+                let preset_result = player.set_audio_preset(preset).await;
+                let speed_result = player.set_speed(speed).await;
+                (preset_result, speed_result)
+            };
+            let acknowledge = async {
+                for name in ["af", "speed"] {
+                    let (command, reply) = commands.recv().await.unwrap();
+                    assert_eq!(command, name);
+                    let state = player.get_state().await;
+                    assert_eq!(state.speed, previous.speed);
+                    if accept && name == "speed" {
+                        assert_eq!(state.audio_preset, preset);
+                        assert!(matches!(events.try_recv().unwrap(),
+                            OrchestratorEvent::AudioPresetChanged(value) if value == preset));
+                    } else {
+                        assert_eq!(state.audio_preset, previous.audio_preset);
+                    }
+                    assert!(events.try_recv().is_err());
+                    let result = if accept {
+                        Ok(())
+                    } else {
+                        Err(CadenceError::MpvCommand {
+                            command,
+                            message: "rejected".into(),
+                        })
+                    };
+                    reply.send(result).unwrap();
+                }
+            };
+            let ((preset_result, speed_result), ()) = tokio::join!(change, acknowledge);
+            let state = player.get_state().await;
+            if accept {
+                preset_result.unwrap();
+                speed_result.unwrap();
+                assert_eq!(state.audio_preset, preset);
+                assert_eq!(state.speed, speed);
+                assert!(matches!(events.try_recv().unwrap(),
+                    OrchestratorEvent::SpeedChanged(value) if value == speed));
+            } else {
+                assert!(matches!(
+                    preset_result,
+                    Err(CadenceError::MpvCommand { .. })
+                ));
+                assert!(matches!(speed_result, Err(CadenceError::MpvCommand { .. })));
+                assert_eq!(state.audio_preset, previous.audio_preset);
+                assert_eq!(state.speed, previous.speed);
+            }
+            assert!(events.try_recv().is_err());
+        }
+
+        player.handle_mpv_event(MpvEvent::Disconnected).await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            OrchestratorEvent::ConnectionChanged { connected: false }
+        ));
+        let state = player.get_state().await;
+        assert_eq!(state.audio_preset, AudioPreset::Normal);
+        assert_eq!(state.speed, 1.0);
+
+        let acknowledge_restore = async {
+            for name in ["volume", "loop-file", "af", "speed"] {
+                let (command, reply) = commands.recv().await.unwrap();
+                assert_eq!(command, name);
+                reply.send(Ok(())).unwrap();
+            }
+        };
+        tokio::join!(player.restore_after_reconnect(), acknowledge_restore);
+        let state = player.get_state().await;
+        assert_eq!(state.audio_preset, AudioPreset::Lofi);
+        assert_eq!(state.speed, 0.8);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            OrchestratorEvent::AudioPresetChanged(AudioPreset::Lofi)
+        ));
+        assert!(
+            matches!(events.try_recv().unwrap(), OrchestratorEvent::SpeedChanged(speed) if speed == 0.8)
+        );
     }
 
     fn gated_fixture() -> (Arc<PlayerOrchestrator>, Arc<ResolutionGate>) {

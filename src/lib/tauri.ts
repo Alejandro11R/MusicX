@@ -190,6 +190,10 @@ export function playQueueIndex(index: number): Promise<void> {
   return invoke("play_queue_index", { index });
 }
 
+export function playQueueItem(id: string): Promise<void> {
+  return invoke("play_queue_item", { id });
+}
+
 export function setAudioPreset(preset: AudioPreset): Promise<void> {
   return invoke("set_audio_preset", { preset });
 }

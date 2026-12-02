@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ use crate::models::search_result::SearchResult;
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_YT_DLP: usize = 2;
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60); // 30 minutos
+const SEARCH_CACHE_CAPACITY: usize = 200;
+const AUDIO_CACHE_CAPACITY: usize = 500;
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const CIRCUIT_BREAKER_RESET: Duration = Duration::from_secs(60);
 
@@ -81,21 +84,46 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Entrada de cache para URLs de audio resueltas.
-#[derive(Debug, Clone)]
-struct CacheEntry {
-    url: String,
+struct CacheEntry<T> {
+    value: T,
+    inserted_at: Instant,
     expires_at: Instant,
 }
 
-impl CacheEntry {
-    fn new(url: String) -> Self {
-        let expires_at = Instant::now() + ttl_from_url(&url, now_unix_secs());
-        Self { url, expires_at }
-    }
-
+impl<T> CacheEntry<T> {
     fn is_valid(&self) -> bool {
         Instant::now() < self.expires_at
+    }
+}
+
+// Callers serialize insertions through the circuit breaker lock.
+fn cache_insert<T>(
+    cache: &DashMap<String, CacheEntry<T>>,
+    capacity: usize,
+    key: String,
+    value: T,
+    ttl: Duration,
+) {
+    if ttl.is_zero() {
+        return;
+    }
+    let inserted_at = Instant::now();
+    cache.insert(
+        key,
+        CacheEntry {
+            value,
+            inserted_at,
+            expires_at: inserted_at + ttl,
+        },
+    );
+    if cache.len() > capacity {
+        let oldest = cache
+            .iter()
+            .min_by_key(|entry| entry.inserted_at)
+            .map(|entry| entry.key().clone());
+        if let Some(oldest) = oldest {
+            cache.remove(&oldest);
+        }
     }
 }
 
@@ -136,6 +164,18 @@ impl CircuitBreaker {
         }
     }
 
+    fn record_result<T>(&mut self, result: &Result<T, CadenceError>) {
+        match result {
+            Ok(_) => self.record_success(),
+            Err(
+                CadenceError::YtDlpSpawn(_) | CadenceError::YtDlpIo(_) | CadenceError::YtDlpTimeout,
+            ) => {
+                self.record_failure();
+            }
+            Err(_) => {}
+        }
+    }
+
     fn can_execute(&mut self) -> bool {
         match self.state {
             CircuitState::Closed => true,
@@ -155,8 +195,8 @@ impl CircuitBreaker {
 
 /// Servicio yt-dlp con cache, semáforo y circuit breaker.
 pub struct YtDlpService {
-    cache: Arc<DashMap<String, CacheEntry>>,
-    search_cache: Arc<DashMap<String, Vec<SearchResult>>>,
+    cache: Arc<DashMap<String, CacheEntry<String>>>,
+    search_cache: Arc<DashMap<String, CacheEntry<Vec<SearchResult>>>>,
     semaphore: Arc<Semaphore>,
     circuit_breaker: Arc<tokio::sync::Mutex<CircuitBreaker>>,
 }
@@ -236,29 +276,14 @@ impl YtDlpService {
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchResult>, CadenceError> {
         let cache_key = format!("search:{}:{}", query, limit);
 
-        // Check cache first
-        if let Some(cached) = self.search_cache.get(&cache_key) {
-            if !cached.is_empty() {
-                tracing::debug!(query = %query, limit, "Search cache hit");
-                return Ok(cached.clone());
-            }
+        if let Some(cached) = self
+            .search_cache
+            .get(&cache_key)
+            .filter(|entry| entry.is_valid())
+        {
+            tracing::debug!(query = %query, limit, "Search cache hit");
+            return Ok(cached.value.clone());
         }
-
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| CadenceError::YtDlpExecution {
-                message: "Semaphore closed".to_string(),
-            })?;
-
-        let mut cb = self.circuit_breaker.lock().await;
-        if !cb.can_execute() {
-            return Err(CadenceError::YtDlpExecution {
-                message: "Circuit breaker open - too many failures".to_string(),
-            });
-        }
-        drop(cb);
 
         let trimmed = query.trim();
         let direct_id = extract_youtube_video_id(trimmed);
@@ -267,24 +292,13 @@ impl YtDlpService {
         } else {
             format!("ytsearch{limit}:{trimmed}")
         };
-        let output = self
-            .run_yt_dlp_search(&["--flat-playlist", "-j", &search_spec])
-            .await;
-
-        let mut cb = self.circuit_breaker.lock().await;
-        match &output {
-            Ok(results) => {
-                cb.record_success();
-                // Cache successful results
-                self.search_cache.insert(cache_key, results.clone());
-                Ok(results.clone())
-            }
-            Err(_) => {
-                cb.record_failure();
-                // Return the error (move it out)
-                output
-            }
-        }
+        self.execute(
+            self.run_yt_dlp_search(&["--flat-playlist", "-j", &search_spec]),
+            |results| {
+                self.cache_search_results(cache_key, results);
+            },
+        )
+        .await
     }
 
     /// Resuelve un video ID a URL de audio directa.
@@ -294,13 +308,28 @@ impl YtDlpService {
             .cache
             .get(video_id)
             .filter(|entry| entry.is_valid())
-            .map(|entry| entry.url.clone());
+            .map(|entry| entry.value.clone());
 
         if let Some(url) = cached_url {
             tracing::debug!(video_id = %video_id, "Audio URL cache hit");
             return Ok(url);
         }
 
+        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+        self.execute(
+            self.run_yt_dlp_resolve(&["-f", "bestaudio", "-g", &watch_url]),
+            |url| {
+                self.cache_audio_url(video_id, url);
+            },
+        )
+        .await
+    }
+
+    async fn execute<T>(
+        &self,
+        run: impl Future<Output = Result<T, CadenceError>>,
+        cache_result: impl FnOnce(&T),
+    ) -> Result<T, CadenceError> {
         let _permit = self
             .semaphore
             .acquire()
@@ -309,33 +338,43 @@ impl YtDlpService {
                 message: "Semaphore closed".to_string(),
             })?;
 
-        let mut cb = self.circuit_breaker.lock().await;
-        if !cb.can_execute() {
+        if !self.circuit_breaker.lock().await.can_execute() {
             return Err(CadenceError::YtDlpExecution {
                 message: "Circuit breaker open - too many failures".to_string(),
             });
         }
-        drop(cb);
 
-        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let output = self
-            .run_yt_dlp_resolve(&["-f", "bestaudio", "-g", &watch_url])
-            .await;
-
+        let output = run.await;
         let mut cb = self.circuit_breaker.lock().await;
-        match &output {
-            Ok(url) => {
-                cb.record_success();
-                self.cache
-                    .insert(video_id.to_string(), CacheEntry::new(url.clone()));
-                Ok(url.clone())
-            }
-            Err(_) => {
-                cb.record_failure();
-                // Return the error (move it out)
-                output
-            }
+        cb.record_result(&output);
+        if let Ok(value) = &output {
+            self.cleanup_expired();
+            cache_result(value);
         }
+        output
+    }
+
+    fn cache_search_results(&self, key: String, results: &[SearchResult]) {
+        if !results.is_empty() {
+            cache_insert(
+                &self.search_cache,
+                SEARCH_CACHE_CAPACITY,
+                key,
+                results.to_vec(),
+                CACHE_TTL,
+            );
+        }
+    }
+
+    fn cache_audio_url(&self, video_id: &str, url: &str) {
+        let ttl = ttl_from_url(url, now_unix_secs());
+        cache_insert(
+            &self.cache,
+            AUDIO_CACHE_CAPACITY,
+            video_id.to_string(),
+            url.to_string(),
+            ttl,
+        );
     }
 
     /// Invalida cache para un video específico.
@@ -346,7 +385,7 @@ impl YtDlpService {
     /// Limpia cache expirado.
     pub fn cleanup_expired(&self) {
         self.cache.retain(|_, v| v.is_valid());
-        self.search_cache.retain(|_, v| !v.is_empty());
+        self.search_cache.retain(|_, v| v.is_valid());
     }
 
     /// Ejecuta yt-dlp para búsqueda y parsea resultados.
@@ -509,6 +548,7 @@ pub async fn resolve_audio(video_id: &str) -> Result<String, CadenceError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::future::ready;
 
     #[tokio::test]
     #[ignore = "requires live YouTube network access and yt-dlp"]
@@ -641,6 +681,148 @@ mod tests {
         assert_eq!(permits, MAX_CONCURRENT_YT_DLP);
     }
 
+    #[tokio::test]
+    async fn restricted_videos_leave_the_shared_breaker_available_for_search() {
+        let service = YtDlpService::new();
+        for stderr in [
+            "Sign in to confirm your age",
+            "No formats",
+            "Video unavailable",
+        ] {
+            for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+                let error = service.annotate_execution_failure(stderr.into(), &[]);
+                let expected = error.to_string();
+                let result = service
+                    .execute(ready(Err::<String, _>(error)), |_| {})
+                    .await;
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            }
+        }
+
+        let search = service.execute(ready(Ok(Vec::<SearchResult>::new())), |_| {});
+        assert!(search.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn spawn_io_and_timeout_errors_open_the_shared_breaker() {
+        let service = YtDlpService::new();
+        let failures = [
+            CadenceError::YtDlpSpawn(std::io::Error::other("spawn failed")),
+            CadenceError::YtDlpIo(std::io::Error::other("read failed")),
+            CadenceError::YtDlpTimeout,
+            CadenceError::YtDlpTimeout,
+            CadenceError::YtDlpTimeout,
+        ];
+        for failure in failures {
+            let expected = failure.to_string();
+            let result = service
+                .execute(ready(Err::<String, _>(failure)), |_| {})
+                .await;
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+        let result = service.execute(ready(Ok(())), |_| {}).await;
+        assert!(
+            matches!(result, Err(CadenceError::YtDlpExecution { message })
+            if message == "Circuit breaker open - too many failures")
+        );
+    }
+
+    async fn open_breaker(service: &YtDlpService) {
+        let mut breaker = service.circuit_breaker.lock().await;
+        for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+            breaker.record_failure();
+        }
+    }
+
+    #[tokio::test]
+    async fn search_cache_uses_ttl_and_evicts_oldest_at_capacity() {
+        let service = YtDlpService::new();
+        let results = vec![SearchResult::from(YtDlpEntry {
+            id: "abc123".into(),
+            title: "Some Track".into(),
+            artist: None,
+            duration: Some(120.0),
+            ie_key: None,
+        })];
+        for i in 0..=SEARCH_CACHE_CAPACITY {
+            service
+                .execute(ready(Ok(results.clone())), |results| {
+                    service.cache_search_results(format!("search:query{i}:1"), results);
+                })
+                .await
+                .unwrap();
+            if i == 0 {
+                service
+                    .search_cache
+                    .get_mut("search:query0:1")
+                    .unwrap()
+                    .inserted_at -= Duration::from_secs(1);
+            }
+        }
+        assert_eq!(service.search_cache.len(), SEARCH_CACHE_CAPACITY);
+        assert!(!service.search_cache.contains_key("search:query0:1"));
+        open_breaker(&service).await;
+        assert_eq!(service.search("query1", 1).await.unwrap(), results);
+
+        {
+            let mut entry = service.search_cache.get_mut("search:query1:1").unwrap();
+            assert_eq!(entry.expires_at - entry.inserted_at, CACHE_TTL);
+            entry.expires_at = Instant::now();
+        }
+        assert!(service.search("query1", 1).await.is_err());
+        service.circuit_breaker.lock().await.record_success();
+
+        service
+            .execute(ready(Ok(results)), |results| {
+                service.cache_search_results("search:fresh:1".into(), results);
+            })
+            .await
+            .unwrap();
+        assert_eq!(service.search_cache.len(), SEARCH_CACHE_CAPACITY);
+        assert!(!service.search_cache.contains_key("search:query1:1"));
+        assert!(service.search_cache.contains_key("search:query2:1"));
+    }
+
+    #[tokio::test]
+    async fn audio_cache_evicts_expired_entries_then_oldest_at_capacity() {
+        let service = YtDlpService::new();
+        let url = "https://x.test/audio";
+        let short_lived_url = format!("{url}?expire={}", now_unix_secs() + 120);
+        for i in 0..=AUDIO_CACHE_CAPACITY {
+            let url = if i == 1 { &short_lived_url } else { url };
+            service
+                .execute(ready(Ok(url.to_string())), |url| {
+                    service.cache_audio_url(&format!("video{i}"), url);
+                })
+                .await
+                .unwrap();
+            if i == 0 {
+                service.cache.get_mut("video0").unwrap().inserted_at -= Duration::from_secs(1);
+            }
+        }
+        assert_eq!(service.cache.len(), AUDIO_CACHE_CAPACITY);
+        assert!(!service.cache.contains_key("video0"));
+        open_breaker(&service).await;
+        assert_eq!(
+            service.resolve_audio("video1").await.unwrap(),
+            short_lived_url
+        );
+
+        service.cache.get_mut("video1").unwrap().expires_at = Instant::now();
+        assert!(service.resolve_audio("video1").await.is_err());
+        service.circuit_breaker.lock().await.record_success();
+        service
+            .execute(ready(Ok(url.to_string())), |url| {
+                service.cache_audio_url("fresh", url);
+            })
+            .await
+            .unwrap();
+        assert_eq!(service.cache.len(), AUDIO_CACHE_CAPACITY);
+        assert!(!service.cache.contains_key("video1"));
+        assert!(service.cache.contains_key("video2"));
+        assert!(service.cache.contains_key("fresh"));
+    }
+
     #[test]
     fn ttl_uses_signed_expiry_minus_safety_margin() {
         let now = 1_000_000;
@@ -686,11 +868,13 @@ mod tests {
 
     #[test]
     fn expired_url_is_not_cached() {
-        let entry = CacheEntry::new(format!(
+        let service = YtDlpService::new();
+        let url = format!(
             "https://x.test/a?expire={}",
             now_unix_secs().saturating_sub(5)
-        ));
-        assert!(!entry.is_valid());
+        );
+        service.cache_audio_url("expired", &url);
+        assert!(service.cache.is_empty());
     }
 
     #[test]
