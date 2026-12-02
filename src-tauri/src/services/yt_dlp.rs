@@ -364,11 +364,10 @@ impl YtDlpService {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
 
-        let child = cmd.spawn().map_err(CadenceError::YtDlpSpawn)?;
-
-        tracing::debug!(pid = ?child.id(), elapsed = ?start.elapsed(), "[yt-dlp] spawned");
-
-        let output = timeout(YT_DLP_TIMEOUT, child.wait_with_output())
+        let output = crate::services::binaries::launch_yt_dlp(&mut cmd)
+            .await
+            .map_err(CadenceError::YtDlpSpawn)?;
+        let output = timeout(YT_DLP_TIMEOUT, output)
             .await
             .map_err(|_| {
                 tracing::warn!(elapsed = ?start.elapsed(), "[yt-dlp] TIMED OUT");
@@ -419,11 +418,10 @@ impl YtDlpService {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
 
-        let child = cmd.spawn().map_err(CadenceError::YtDlpSpawn)?;
-
-        tracing::debug!(pid = ?child.id(), elapsed = ?start.elapsed(), "[yt-dlp] spawned");
-
-        let output = timeout(YT_DLP_TIMEOUT, child.wait_with_output())
+        let output = crate::services::binaries::launch_yt_dlp(&mut cmd)
+            .await
+            .map_err(CadenceError::YtDlpSpawn)?;
+        let output = timeout(YT_DLP_TIMEOUT, output)
             .await
             .map_err(|_| {
                 tracing::warn!(elapsed = ?start.elapsed(), "[yt-dlp] TIMED OUT");

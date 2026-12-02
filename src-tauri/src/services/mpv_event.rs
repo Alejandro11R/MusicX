@@ -1,25 +1,34 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::time::sleep;
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 
 use crate::errors::CadenceError;
 
 const SOCKET_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const SOCKET_CONNECT_MAX_ATTEMPTS: u32 = 50;
+#[cfg(any(windows, test))]
+const FIRST_PIPE_CONNECT_MAX_ATTEMPTS: u32 = 150;
+#[cfg(windows)]
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(16);
+#[cfg(not(windows))]
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const CMD_CHANNEL_CAPACITY: usize = 32;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 
 // IDs estables para `observe_property` (mpv los devuelve en `property-change`).
 const OBS_PAUSE: u64 = 1;
@@ -33,13 +42,21 @@ const OBS_LOOP_FILE: u64 = 5;
 #[non_exhaustive]
 pub enum MpvEvent {
     /// La reproducción se pausó/reanudó.
-    PauseChanged { paused: bool },
+    PauseChanged {
+        paused: bool,
+    },
     /// Cambió la posición de reproducción (evento periódico).
-    PositionChanged { position_seconds: f64 },
+    PositionChanged {
+        position_seconds: f64,
+    },
     /// Cambió la duración del track actual.
-    DurationChanged { duration_seconds: f64 },
+    DurationChanged {
+        duration_seconds: f64,
+    },
     /// Cambió el volumen.
-    VolumeChanged { volume: f64 },
+    VolumeChanged {
+        volume: f64,
+    },
     /// Llegó al final del archivo. `reason` puede ser "eof", "stop", "error",
     /// "redirect" o "quit"; `error` trae el detalle si mpv no pudo abrir el
     /// stream (por ejemplo HTTP 403 por una URL firmada expirada).
@@ -47,9 +64,15 @@ pub enum MpvEvent {
         reason: String,
         position_seconds: Option<f64>,
         error: Option<String>,
+        load_id: Option<u64>,
+    },
+    FileLoaded {
+        load_id: u64,
     },
     /// Cambió la propiedad loop-file.
-    LoopChanged { looping: bool },
+    LoopChanged {
+        looping: bool,
+    },
     /// Se perdió la conexión con mpv; el supervisor intentará reconectar.
     Disconnected,
     /// La conexión con mpv se restableció (proceso reiniciado).
@@ -81,23 +104,61 @@ enum MpvCommand {
     /// Carga un archivo (loadfile).
     LoadFile {
         url: String,
+        load_id: Option<u64>,
         reply_tx: oneshot::Sender<Result<(), CadenceError>>,
     },
     /// Detiene la reproducción.
     Stop {
         reply_tx: oneshot::Sender<Result<(), CadenceError>>,
     },
-    /// Apaga mpv.
-    Shutdown,
+}
+
+struct CommandRequest {
+    command: MpvCommand,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct ActiveChild(Mutex<Option<Child>>);
+
+impl ActiveChild {
+    fn register(&self, mut child: Child, shutdown: &watch::Receiver<bool>) {
+        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if *shutdown.borrow() {
+            let _ = child.start_kill();
+        }
+        *active = Some(child);
+    }
+
+    fn kill(&self) {
+        if let Some(child) = self
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+        {
+            let _ = child.start_kill();
+        }
+    }
+
+    fn kill_and_take(&self) -> Option<Child> {
+        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(child) = active.as_mut() {
+            let _ = child.start_kill();
+        }
+        active.take()
+    }
 }
 
 /// Comando enviado a mpv que aún no tiene respuesta.
 struct PendingCommand {
-    reply: oneshot::Sender<Result<(), CadenceError>>,
+    reply: Option<oneshot::Sender<Result<(), CadenceError>>>,
+    deadline: Instant,
     /// Propiedad a reflejar en el status cuando mpv confirme el comando.
     /// Se aplica en la respuesta (y no al enviar) para no pisar con un
     /// `property-change` atrasado de un comando anterior.
     optimistic: Option<(String, Value)>,
+    load_id: Option<u64>,
 }
 
 enum ConnectionOutcome {
@@ -112,7 +173,9 @@ enum ConnectionOutcome {
 /// reinicio del proceso hijo y del socket.
 #[derive(Clone)]
 pub struct MpvPlayer {
-    cmd_tx: mpsc::Sender<MpvCommand>,
+    cmd_tx: mpsc::Sender<CommandRequest>,
+    shutdown_tx: watch::Sender<bool>,
+    child: Arc<ActiveChild>,
     status_rx: watch::Receiver<MpvStatus>,
     event_tx: broadcast::Sender<MpvEvent>,
 }
@@ -135,17 +198,33 @@ impl MpvPlayer {
         Self,
         mpsc::Receiver<(String, oneshot::Sender<Result<(), CadenceError>>)>,
     ) {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<CommandRequest>(CMD_CHANNEL_CAPACITY);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (_, status_rx) = watch::channel(MpvStatus::default());
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (tx, rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
         tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                let command = match cmd {
-                    MpvCommand::SetProperty { name, reply_tx, .. } => (name, reply_tx),
-                    MpvCommand::LoadFile { url, reply_tx } => (format!("load:{url}"), reply_tx),
+            loop {
+                let request = tokio::select! {
+                    request = cmd_rx.recv() => request,
+                    _ = shutdown_rx.changed() => None,
+                };
+                let Some(request) = request else { break };
+                let command = match request.command {
+                    MpvCommand::SetProperty {
+                        name,
+                        value,
+                        reply_tx,
+                    } => {
+                        let name = if name == "pause" && value == json!(false) {
+                            "resume".into()
+                        } else {
+                            name
+                        };
+                        (name, reply_tx)
+                    }
+                    MpvCommand::LoadFile { url, reply_tx, .. } => (format!("load:{url}"), reply_tx),
                     MpvCommand::Stop { reply_tx } => ("stop".into(), reply_tx),
-                    MpvCommand::Shutdown => break,
                 };
                 if tx.send(command).await.is_err() {
                     break;
@@ -155,6 +234,8 @@ impl MpvPlayer {
         (
             Self {
                 cmd_tx,
+                shutdown_tx,
+                child: Arc::new(ActiveChild::default()),
                 status_rx,
                 event_tx,
             },
@@ -190,6 +271,9 @@ impl MpvPlayer {
 
     async fn start(socket_path: PathBuf) -> (Self, bool) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let child = Arc::new(ActiveChild::default());
+        let supervisor_child = child.clone();
         let (status_tx, status_rx) = watch::channel(MpvStatus::default());
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
 
@@ -202,13 +286,15 @@ impl MpvPlayer {
                 cmd_rx,
                 supervisor_status,
                 supervisor_events,
+                shutdown_rx,
+                supervisor_child,
             )
             .await;
         });
 
         // Esperar la primera conexión (o fallar como antes si mpv no existe).
         let mut rx = status_rx.clone();
-        let connected = tokio::time::timeout(Duration::from_secs(8), async move {
+        let connected = timeout(STARTUP_TIMEOUT, async move {
             loop {
                 if rx.borrow_and_update().connected {
                     return true;
@@ -224,6 +310,8 @@ impl MpvPlayer {
         (
             Self {
                 cmd_tx,
+                shutdown_tx,
+                child,
                 status_rx,
                 event_tx,
             },
@@ -255,14 +343,18 @@ impl MpvPlayer {
     /// Supervisa el proceso mpv: arranca, escucha, y si la conexión se cae
     /// reinicia con backoff exponencial conservando el canal de comandos.
     async fn run_supervisor(
-        socket_path: PathBuf,
-        mut cmd_rx: mpsc::Receiver<MpvCommand>,
+        #[cfg_attr(windows, allow(unused_variables))] socket_path: PathBuf,
+        mut cmd_rx: mpsc::Receiver<CommandRequest>,
         status_tx: watch::Sender<MpvStatus>,
         event_tx: broadcast::Sender<MpvEvent>,
+        mut shutdown: watch::Receiver<bool>,
+        child: Arc<ActiveChild>,
     ) {
         let mut backoff = RECONNECT_BACKOFF_MIN;
+        #[cfg(windows)]
+        let mut first_launch = true;
 
-        loop {
+        while !*shutdown.borrow() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let (launch_socket, lease) = match Self::allocate_mpv_session(&socket_path) {
                 Ok(pair) => pair,
@@ -270,18 +362,20 @@ impl MpvPlayer {
                     tracing::error!(error = %err, "Failed to allocate private mpv session, will retry");
                     let _ = status_tx.send(MpvStatus::default());
                     let _ = event_tx.send(MpvEvent::Disconnected);
-                    if !Self::sleep_or_shutdown(&mut cmd_rx, backoff).await {
+                    if !Self::sleep_or_shutdown(&mut cmd_rx, &mut shutdown, backoff).await {
                         break;
                     }
                     backoff = Self::next_backoff(backoff);
                     continue;
                 }
             };
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             let launch_socket = socket_path.clone();
+            #[cfg(windows)]
+            let launch_socket = windows_pipe_path(&std::env::var("USERNAME").unwrap_or_default());
 
-            let mut process = match Self::spawn_mpv(&launch_socket) {
-                Ok(child) => child,
+            match Self::spawn_mpv(&launch_socket) {
+                Ok(process) => child.register(process, &shutdown),
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to spawn mpv, will retry");
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -291,7 +385,7 @@ impl MpvPlayer {
                     }
                     let _ = status_tx.send(MpvStatus::default());
                     let _ = event_tx.send(MpvEvent::Disconnected);
-                    if !Self::sleep_or_shutdown(&mut cmd_rx, backoff).await {
+                    if !Self::sleep_or_shutdown(&mut cmd_rx, &mut shutdown, backoff).await {
                         break;
                     }
                     backoff = Self::next_backoff(backoff);
@@ -300,65 +394,55 @@ impl MpvPlayer {
             };
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let wait_result = Self::wait_for_socket(&launch_socket, &lease).await;
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let wait_result = Self::wait_for_socket(&launch_socket).await;
+            let connecting = Self::wait_for_socket(&launch_socket, &lease);
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+            let connecting = Self::wait_for_socket(&launch_socket);
+            #[cfg(windows)]
+            let connecting = Self::wait_for_socket(
+                &launch_socket,
+                &child,
+                windows_pipe_attempts(&mut first_launch),
+            );
 
-            let stream = match wait_result {
-                Ok(stream) => stream,
-                Err(err) => {
-                    tracing::error!(error = %err, "mpv IPC socket never appeared, restarting");
-                    let _ = process.kill().await;
-                    let _ = process.wait().await;
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    {
-                        let _ = lease.remove_socket();
-                        drop(lease);
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    let _ = std::fs::remove_file(&launch_socket);
-                    let _ = status_tx.send(MpvStatus::default());
-                    let _ = event_tx.send(MpvEvent::Disconnected);
-                    if !Self::sleep_or_shutdown(&mut cmd_rx, backoff).await {
-                        break;
-                    }
-                    backoff = Self::next_backoff(backoff);
-                    continue;
-                }
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.changed() => ConnectionOutcome::Shutdown,
+                outcome = async {
+                    let stream = match connecting.await {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            tracing::error!(error = %err, "mpv IPC socket never appeared, restarting");
+                            return ConnectionOutcome::Lost;
+                        }
+                    };
+                    let (reader, writer) = tokio::io::split(stream);
+                    let mut status = MpvStatus {
+                        connected: true,
+                        volume: 100.0,
+                        ..MpvStatus::default()
+                    };
+                    let _ = status_tx.send(status.clone());
+                    let _ = event_tx.send(MpvEvent::Reconnected);
+                    backoff = RECONNECT_BACKOFF_MIN;
+                    Self::run_connection(
+                        BufReader::new(reader),
+                        writer,
+                        &mut cmd_rx,
+                        &status_tx,
+                        &event_tx,
+                        &mut status,
+                    )
+                    .await
+                } => outcome,
             };
 
-            let (reader, writer) = tokio::io::split(stream);
-
-            // Estado inicial hasta que `observe_property` reporte los reales.
-            let mut status = MpvStatus {
-                connected: true,
-                volume: 100.0,
-                ..MpvStatus::default()
-            };
-            let _ = status_tx.send(status.clone());
-            let _ = event_tx.send(MpvEvent::Reconnected);
-            backoff = RECONNECT_BACKOFF_MIN;
-
-            let outcome = Self::run_connection(
-                BufReader::new(reader),
-                writer,
-                &mut cmd_rx,
-                &status_tx,
-                &event_tx,
-                &mut status,
-            )
-            .await;
-
-            status.connected = false;
-            let _ = status_tx.send(status);
-            let _ = process.kill().await;
-            let _ = process.wait().await;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                let _ = lease.remove_socket();
-                drop(lease);
+            status_tx.send_modify(|status| status.connected = false);
+            if let Some(mut process) = child.kill_and_take() {
+                let _ = process.wait().await;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let _ = lease.remove_socket();
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             let _ = std::fs::remove_file(&launch_socket);
 
             match outcome {
@@ -366,7 +450,7 @@ impl MpvPlayer {
                 ConnectionOutcome::Lost => {
                     tracing::warn!("mpv connection lost; reconnecting");
                     let _ = event_tx.send(MpvEvent::Disconnected);
-                    if !Self::sleep_or_shutdown(&mut cmd_rx, backoff).await {
+                    if !Self::sleep_or_shutdown(&mut cmd_rx, &mut shutdown, backoff).await {
                         break;
                     }
                     backoff = Self::next_backoff(backoff);
@@ -381,17 +465,20 @@ impl MpvPlayer {
         (current * 2).min(RECONNECT_BACKOFF_MAX)
     }
 
-    /// Espera `delay`, pero aborta si llega un `Shutdown` por el canal.
-    /// Devuelve false si se pidió apagar.
-    async fn sleep_or_shutdown(cmd_rx: &mut mpsc::Receiver<MpvCommand>, delay: Duration) -> bool {
+    async fn sleep_or_shutdown(
+        cmd_rx: &mut mpsc::Receiver<CommandRequest>,
+        shutdown: &mut watch::Receiver<bool>,
+        delay: Duration,
+    ) -> bool {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
                 _ = &mut sleep => return true,
+                _ = shutdown.changed() => return false,
                 cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(MpvCommand::Shutdown) | None => return false,
+                    match cmd.map(|request| request.command) {
+                        None => return false,
                         Some(MpvCommand::SetProperty { reply_tx, .. })
                         | Some(MpvCommand::LoadFile { reply_tx, .. })
                         | Some(MpvCommand::Stop { reply_tx }) => {
@@ -409,19 +496,7 @@ impl MpvPlayer {
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
         let _ = std::fs::remove_file(socket_path);
 
-        let ipc_arg = if cfg!(windows) {
-            let path_str = socket_path.to_string_lossy();
-            if path_str.starts_with(r"\\.\pipe\") {
-                format!("--input-ipc-server={}", path_str)
-            } else {
-                format!(
-                    "--input-ipc-server=\\\\.\\pipe\\cadence-mpv-{}",
-                    std::process::id()
-                )
-            }
-        } else {
-            format!("--input-ipc-server={}", socket_path.display())
-        };
+        let ipc_arg = format!("--input-ipc-server={}", socket_path.display());
 
         let mut cmd = Command::new(crate::services::binaries::mpv());
         cmd.arg("--idle=yes")
@@ -448,9 +523,8 @@ impl MpvPlayer {
             }
         }
 
-        cmd.kill_on_drop(true)
-            .spawn()
-            .map_err(CadenceError::MpvSpawn)
+        cmd.kill_on_drop(true);
+        crate::services::win_job::spawn(&mut cmd).map_err(CadenceError::MpvSpawn)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -497,12 +571,24 @@ impl MpvPlayer {
     }
 
     #[cfg(windows)]
-    async fn wait_for_socket(socket_path: &Path) -> Result<NamedPipeClient, CadenceError> {
-        for _ in 0..SOCKET_CONNECT_MAX_ATTEMPTS {
+    async fn wait_for_socket(
+        socket_path: &Path,
+        child: &ActiveChild,
+        attempts: u32,
+    ) -> Result<NamedPipeClient, CadenceError> {
+        for _ in 0..attempts {
             if let Ok(client) =
                 tokio::net::windows::named_pipe::ClientOptions::new().open(socket_path)
             {
                 return Ok(client);
+            }
+            {
+                let mut active = child.0.lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(process) = active.as_mut() {
+                    if process.try_wait().map_err(CadenceError::MpvIo)?.is_some() {
+                        return Err(CadenceError::MpvConnectionClosed);
+                    }
+                }
             }
             sleep(SOCKET_CONNECT_RETRY_DELAY).await;
         }
@@ -514,7 +600,7 @@ impl MpvPlayer {
     async fn run_connection<R, W>(
         mut reader: BufReader<R>,
         mut writer: W,
-        cmd_rx: &mut mpsc::Receiver<MpvCommand>,
+        cmd_rx: &mut mpsc::Receiver<CommandRequest>,
         status_tx: &watch::Sender<MpvStatus>,
         event_tx: &broadcast::Sender<MpvEvent>,
         status: &mut MpvStatus,
@@ -526,12 +612,15 @@ impl MpvPlayer {
         let mut pending_replies: std::collections::HashMap<u64, PendingCommand> =
             std::collections::HashMap::new();
         let mut request_id_counter: u64 = 0;
-        let mut line_buffer = String::new();
+        let mut line_buffer = Vec::new();
         let mut active_entry = None;
+        let mut active_load = None;
+        let mut accepted_load = None;
 
         // Observar las propiedades que la UI necesita. mpv envía un
         // `property-change` inicial con el valor actual por cada observer,
         // lo que además inicializa `status` con datos reales.
+        let observe_deadline = Instant::now() + COMMAND_TIMEOUT;
         for (id, name) in [
             (OBS_PAUSE, "pause"),
             (OBS_VOLUME, "volume"),
@@ -539,115 +628,85 @@ impl MpvPlayer {
             (OBS_DURATION, "duration"),
             (OBS_LOOP_FILE, "loop-file"),
         ] {
-            let observe = json!({ "command": ["observe_property", id, name] });
-            if let Err(err) = send_json(&mut writer, &observe).await {
+            request_id_counter += 1;
+            let observe = json!({
+                "command": ["observe_property", id, name],
+                "request_id": request_id_counter,
+            });
+            if let Err(err) = send_json(&mut writer, &observe, observe_deadline).await {
                 tracing::warn!(error = %err, property = name, "failed to observe property");
                 return ConnectionOutcome::Lost;
             }
+            pending_replies.insert(
+                request_id_counter,
+                PendingCommand {
+                    reply: None,
+                    deadline: observe_deadline,
+                    optimistic: None,
+                    load_id: None,
+                },
+            );
         }
 
         loop {
+            let next_deadline = pending_replies.values().map(|cmd| cmd.deadline).min();
             tokio::select! {
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(MpvCommand::SetProperty { name, value, reply_tx }) => {
-                            request_id_counter += 1;
-                            let request_id = request_id_counter;
-                            let payload = json!({
-                                "command": ["set_property", name, value],
-                                "request_id": request_id,
-                            });
-                            pending_replies.insert(
-                                request_id,
-                                PendingCommand {
-                                    reply: reply_tx,
-                                    optimistic: Some((name.clone(), value.clone())),
-                                },
-                            );
-                            if let Err(err) = send_json(&mut writer, &payload).await {
-                                if let Some(pending) = pending_replies.remove(&request_id) {
-                                    let _ = pending.reply.send(Err(err));
-                                }
-                                return ConnectionOutcome::Lost;
-                            }
-                        }
-                        Some(MpvCommand::LoadFile { url, reply_tx }) => {
-                            request_id_counter += 1;
-                            let request_id = request_id_counter;
-                            let payload = json!({
-                                "command": ["loadfile", url],
-                                "request_id": request_id,
-                            });
-                            pending_replies.insert(
-                                request_id,
-                                PendingCommand {
-                                    reply: reply_tx,
-                                    optimistic: None,
-                                },
-                            );
-                            if let Err(err) = send_json(&mut writer, &payload).await {
-                                if let Some(pending) = pending_replies.remove(&request_id) {
-                                    let _ = pending.reply.send(Err(err));
-                                }
-                                return ConnectionOutcome::Lost;
-                            }
-                            // Un archivo nuevo arranca sin posición/duración.
-                            set_position(status, None, status_tx, event_tx);
-                            set_duration(status, None, status_tx, event_tx);
-                            set_paused(status, false, status_tx, event_tx);
-                        }
-                        Some(MpvCommand::Stop { reply_tx }) => {
-                            request_id_counter += 1;
-                            let request_id = request_id_counter;
-                            let payload = json!({
-                                "command": ["stop"],
-                                "request_id": request_id,
-                            });
-                            pending_replies.insert(
-                                request_id,
-                                PendingCommand {
-                                    reply: reply_tx,
-                                    optimistic: None,
-                                },
-                            );
-                            if let Err(err) = send_json(&mut writer, &payload).await {
-                                if let Some(pending) = pending_replies.remove(&request_id) {
-                                    let _ = pending.reply.send(Err(err));
-                                }
-                                return ConnectionOutcome::Lost;
-                            }
-                            set_position(status, None, status_tx, event_tx);
-                            set_duration(status, None, status_tx, event_tx);
-                        }
-                        Some(MpvCommand::Shutdown) => {
-                            resolve_pending(&mut pending_replies);
-                            return ConnectionOutcome::Shutdown;
-                        }
-                        None => {
-                            // Handle dropped (app shutting down).
-                            resolve_pending(&mut pending_replies);
-                            return ConnectionOutcome::Shutdown;
-                        }
+                _ = wait_for_deadline(next_deadline) => {
+                    tracing::warn!("mpv did not reply before the command deadline");
+                    break;
+                }
+                request = cmd_rx.recv() => {
+                    let Some(CommandRequest { command, deadline }) = request else {
+                        resolve_pending(&mut pending_replies);
+                        return ConnectionOutcome::Shutdown;
+                    };
+                    let write_deadline = next_deadline.map_or(deadline, |next| next.min(deadline));
+                    if Instant::now() >= write_deadline {
+                        break;
+                    }
+                    request_id_counter += 1;
+                    let request_id = request_id_counter;
+                    let (command, reply, optimistic, load_id) = match command {
+                        MpvCommand::SetProperty { name, value, reply_tx } => (
+                            json!(["set_property", name, value]), reply_tx, Some((name, value)), None,
+                        ),
+                        MpvCommand::LoadFile { url, load_id, reply_tx } => (
+                            json!(["loadfile", url]), reply_tx, None, load_id,
+                        ),
+                        MpvCommand::Stop { reply_tx } => (json!(["stop"]), reply_tx, None, None),
+                    };
+                    let clears_timeline = optimistic.is_none();
+                    let payload = json!({ "command": command, "request_id": request_id });
+                    if let Err(err) = send_json(&mut writer, &payload, write_deadline).await {
+                        let _ = reply.send(Err(err));
+                        break;
+                    }
+                    pending_replies.insert(request_id, PendingCommand {
+                        reply: Some(reply), deadline, optimistic, load_id,
+                    });
+                    if clears_timeline {
+                        set_position(status, None, status_tx, event_tx);
+                        set_duration(status, None, status_tx, event_tx);
                     }
                 }
 
-                read_result = reader.read_line(&mut line_buffer) => {
-                    let bytes_read = match read_result {
-                        Ok(n) => n,
+                read_result = read_mpv_line(&mut reader, &mut line_buffer) => {
+                    match read_result {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!("mpv socket closed (EOF)");
+                            break;
+                        }
                         Err(err) => {
                             tracing::error!(error = %err, "error reading from mpv socket");
                             break;
                         }
-                    };
-                    if bytes_read == 0 {
-                        tracing::warn!("mpv socket closed (EOF)");
-                        break;
                     }
 
-                    let message: Value = match serde_json::from_str(&line_buffer) {
+                    let message: Value = match serde_json::from_slice(&line_buffer) {
                         Ok(value) => value,
                         Err(err) => {
-                            tracing::warn!(error = %err, line = %line_buffer, "failed to parse mpv message");
+                            tracing::warn!(error = %err, "failed to parse mpv message");
                             line_buffer.clear();
                             continue;
                         }
@@ -670,31 +729,43 @@ impl MpvPlayer {
                                 if let Some((name, value)) = pending.optimistic.take() {
                                     apply_property(status, &name, &value, status_tx, event_tx);
                                 }
+                                if let Some(load_id) = pending.load_id {
+                                    let entry = message["data"]["playlist_entry_id"].as_i64();
+                                    accepted_load = Some((load_id, entry));
+                                    if entry.is_some() && entry == active_entry {
+                                        active_load = Some(load_id);
+                                    }
+                                }
                             }
-                            let _ = pending.reply.send(result);
+                            if let Some(reply) = pending.reply {
+                                let _ = reply.send(result);
+                            }
                         }
                     } else if let Some(event_name) =
                         message.get("event").and_then(Value::as_str)
                     {
                         if event_name == "start-file" {
                             active_entry = end_file_field(&message, "playlist_entry_id").and_then(Value::as_i64);
+                            // Older mpv replies omit the entry ID. In that case use the
+                            // start-file event following the acknowledged load.
+                            active_load = accepted_load
+                                .filter(|(_, entry)| entry.is_none() || *entry == active_entry)
+                                .map(|(load_id, _)| load_id);
                         }
-                        if event_name == "end-file" && stale_end_file(active_entry, &message) {
-                            continue;
-                        }
-                        match Self::handle_mpv_event(
-                            event_name,
-                            &message,
-                            status,
-                            status_tx,
-                            event_tx,
-                        ) {
-                            Some(ConnectionOutcome::Shutdown) => {
-                                resolve_pending(&mut pending_replies);
-                                return ConnectionOutcome::Shutdown;
+                        if event_name == "end-file" {
+                            let entry = end_file_field(&message, "playlist_entry_id").and_then(Value::as_i64);
+                            if stale_end_file(active_entry, &message)
+                                || (active_load.is_none() && entry.is_some()
+                                    && accepted_load.is_some_and(|(_, expected)| expected.is_some()
+                                        && expected != entry))
+                            {
+                                continue;
                             }
-                            Some(ConnectionOutcome::Lost) => break,
-                            None => {}
+                        }
+                        if Self::handle_mpv_event(
+                            event_name, &message, status, status_tx, event_tx, active_load,
+                        ).is_some() {
+                            break;
                         }
                     }
                 }
@@ -713,6 +784,7 @@ impl MpvPlayer {
         status: &mut MpvStatus,
         status_tx: &watch::Sender<MpvStatus>,
         event_tx: &broadcast::Sender<MpvEvent>,
+        load_id: Option<u64>,
     ) -> Option<ConnectionOutcome> {
         match event_name {
             "property-change" => {
@@ -743,7 +815,14 @@ impl MpvPlayer {
                     reason,
                     position_seconds: position,
                     error,
+                    load_id,
                 });
+                None
+            }
+            "file-loaded" => {
+                if let Some(load_id) = load_id {
+                    let _ = event_tx.send(MpvEvent::FileLoaded { load_id });
+                }
                 None
             }
             "idle" => {
@@ -751,7 +830,7 @@ impl MpvPlayer {
                 set_duration(status, None, status_tx, event_tx);
                 None
             }
-            "shutdown" => Some(ConnectionOutcome::Shutdown),
+            "shutdown" => Some(ConnectionOutcome::Lost),
             _ => {
                 let _ = event_tx.send(MpvEvent::Other(message.clone()));
                 None
@@ -763,17 +842,24 @@ impl MpvPlayer {
 
     /// Carga un archivo en mpv.
     pub async fn load(&self, url: &str) -> Result<(), CadenceError> {
+        self.load_with_id(url, None).await
+    }
+
+    pub(crate) async fn load_with_id(
+        &self,
+        url: &str,
+        load_id: Option<u64>,
+    ) -> Result<(), CadenceError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MpvCommand::LoadFile {
+        self.send_command(
+            MpvCommand::LoadFile {
                 url: url.to_string(),
+                load_id,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?;
-        reply_rx
-            .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?
+            },
+            reply_rx,
+        )
+        .await
     }
 
     pub async fn pause(&self) -> Result<(), CadenceError> {
@@ -787,13 +873,8 @@ impl MpvPlayer {
     /// Detiene la reproducción y descarga el archivo.
     pub async fn stop(&self) -> Result<(), CadenceError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MpvCommand::Stop { reply_tx })
+        self.send_command(MpvCommand::Stop { reply_tx }, reply_rx)
             .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?;
-        reply_rx
-            .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?
     }
 
     pub async fn set_volume(&self, level: f64) -> Result<(), CadenceError> {
@@ -828,17 +909,32 @@ impl MpvPlayer {
 
     pub async fn set_property(&self, name: &str, value: Value) -> Result<(), CadenceError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MpvCommand::SetProperty {
+        self.send_command(
+            MpvCommand::SetProperty {
                 name: name.to_string(),
                 value,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?;
-        reply_rx
-            .await
-            .map_err(|_| CadenceError::MpvConnectionClosed)?
+            },
+            reply_rx,
+        )
+        .await
+    }
+
+    async fn send_command(
+        &self,
+        command: MpvCommand,
+        reply: oneshot::Receiver<Result<(), CadenceError>>,
+    ) -> Result<(), CadenceError> {
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        timeout_at(deadline, async {
+            self.cmd_tx
+                .send(CommandRequest { command, deadline })
+                .await
+                .map_err(|_| CadenceError::MpvConnectionClosed)?;
+            reply.await.map_err(|_| CadenceError::MpvConnectionClosed)?
+        })
+        .await
+        .map_err(|_| CadenceError::MpvConnectionClosed)?
     }
 
     pub async fn set_media_title(&self, title: &str) -> Result<(), CadenceError> {
@@ -860,28 +956,94 @@ impl MpvPlayer {
     /// esa espera, la app sale del `run()` antes de que mpv muera y deja un
     /// proceso huérfano.
     pub async fn shutdown(&self) {
-        let _ = self.cmd_tx.send(MpvCommand::Shutdown).await;
-        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.cmd_tx.closed()).await;
+        self.shutdown_tx.send_replace(true);
+        self.child.kill();
+        let _ = timeout(SHUTDOWN_TIMEOUT, self.cmd_tx.closed()).await;
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_pipe_attempts(first_launch: &mut bool) -> u32 {
+    if std::mem::take(first_launch) {
+        FIRST_PIPE_CONNECT_MAX_ATTEMPTS
+    } else {
+        SOCKET_CONNECT_MAX_ATTEMPTS
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_pipe_path(username: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let user: String = username
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(64)
+        .collect();
+    let user = if user.is_empty() { "default" } else { &user };
+    let pid = std::process::id();
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    PathBuf::from(format!(
+        r"\\.\pipe\cadence-mpv-{user}-{pid}-{timestamp}-{serial}"
+    ))
+}
+
+async fn read_mpv_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    // read_until preserves the appended bytes when another select branch wins.
+    let remaining = MAX_IPC_LINE_BYTES - line.len();
+    reader
+        .take(remaining as u64)
+        .read_until(b'\n', line)
+        .await?;
+    if line.ends_with(b"\n") {
+        return Ok(true);
+    }
+    if line.len() == MAX_IPC_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mpv IPC line exceeds size limit",
+        ));
+    }
+    Ok(false)
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
 async fn send_json<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
+    deadline: Instant,
 ) -> Result<(), CadenceError> {
     let mut payload = serde_json::to_vec(value).map_err(CadenceError::MpvSerialize)?;
     payload.push(b'\n');
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(CadenceError::MpvIo)?;
-    writer.flush().await.map_err(CadenceError::MpvIo)?;
-    Ok(())
+    timeout_at(deadline, async {
+        writer.write_all(&payload).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| CadenceError::MpvConnectionClosed)?
+    .map_err(CadenceError::MpvIo)
 }
 
 fn resolve_pending(pending: &mut std::collections::HashMap<u64, PendingCommand>) {
     for (_, command) in pending.drain() {
-        let _ = command.reply.send(Err(CadenceError::MpvConnectionClosed));
+        if let Some(reply) = command.reply {
+            let _ = reply.send(Err(CadenceError::MpvConnectionClosed));
+        }
     }
 }
 
@@ -1074,6 +1236,224 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn partial_ipc_line_survives_a_cancelled_read() {
+        let (mut peer, stream) = tokio::io::duplex(128);
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        peer.write_all(br#"{"request_id":42,"#).await.unwrap();
+        tokio::select! {
+            biased;
+            result = read_mpv_line(&mut reader, &mut line) => {
+                panic!("incomplete reply finished: {result:?}");
+            }
+            _ = std::future::ready(()) => {}
+        }
+        peer.write_all(b"\"error\":\"success\"}\n{}\n")
+            .await
+            .unwrap();
+        assert!(read_mpv_line(&mut reader, &mut line).await.unwrap());
+        let reply: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply["request_id"], 42);
+        assert_eq!(reply["error"], "success");
+        line.clear();
+        assert!(read_mpv_line(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, b"{}\n");
+    }
+
+    #[tokio::test]
+    async fn ipc_line_without_newline_is_bounded() {
+        let mut reader = BufReader::new(tokio::io::repeat(b'a'));
+        let mut line = Vec::new();
+        let err = read_mpv_line(&mut reader, &mut line).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(line.len(), MAX_IPC_LINE_BYTES);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn connection_fixture() -> (
+        mpsc::Sender<CommandRequest>,
+        BufReader<tokio::io::DuplexStream>,
+        broadcast::Receiver<MpvEvent>,
+        tokio::task::JoinHandle<ConnectionOutcome>,
+    ) {
+        let (peer, stream) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(stream);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (status_tx, _) = watch::channel(MpvStatus::default());
+        let (events, event_rx) = broadcast::channel(16);
+        let connection = tokio::spawn(async move {
+            MpvPlayer::run_connection(
+                BufReader::new(reader),
+                writer,
+                &mut cmd_rx,
+                &status_tx,
+                &events,
+                &mut MpvStatus::default(),
+            )
+            .await
+        });
+        (cmd_tx, BufReader::new(peer), event_rx, connection)
+    }
+
+    async fn next_wire_command(peer: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        loop {
+            let mut line = String::new();
+            assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+            let command: Value = serde_json::from_str(&line).unwrap();
+            if command["command"][0] != "observe_property" {
+                return command;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_command_expires_and_loses_connection() {
+        let (commands, peer, _events, connection) = connection_fixture();
+        let (reply_tx, reply) = oneshot::channel();
+        commands
+            .send(CommandRequest {
+                command: MpvCommand::Stop { reply_tx },
+                deadline: Instant::now() + Duration::from_millis(50),
+            })
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                reply.await.unwrap(),
+                Err(CadenceError::MpvConnectionClosed)
+            ));
+            assert!(matches!(connection.await.unwrap(), ConnectionOutcome::Lost));
+        })
+        .await
+        .unwrap();
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn child_shutdown_is_connection_loss() {
+        let (_commands, mut peer, _events, connection) = connection_fixture();
+        peer.get_mut()
+            .write_all(b"{\"event\":\"shutdown\"}\n")
+            .await
+            .unwrap();
+        let outcome = timeout(Duration::from_secs(1), connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, ConnectionOutcome::Lost));
+    }
+
+    #[tokio::test]
+    async fn file_loaded_is_attributed_to_the_acknowledged_playlist_entry() {
+        let (commands, mut peer, mut events, connection) = connection_fixture();
+        timeout(Duration::from_secs(1), async {
+            let (reply_tx, reply) = oneshot::channel();
+            commands
+                .send(CommandRequest {
+                    command: MpvCommand::LoadFile {
+                        url: "test.wav".into(),
+                        load_id: Some(87),
+                        reply_tx,
+                    },
+                    deadline: Instant::now() + COMMAND_TIMEOUT,
+                })
+                .await
+                .unwrap();
+            let command = next_wire_command(&mut peer).await;
+            let ack = json!({
+                "request_id": command["request_id"], "error": "success",
+                "data": { "playlist_entry_id": 12 },
+            });
+            send_json(peer.get_mut(), &ack, Instant::now() + COMMAND_TIMEOUT)
+                .await
+                .unwrap();
+            reply.await.unwrap().unwrap();
+            for entry in [11, 12] {
+                send_json(
+                    peer.get_mut(),
+                    &json!({"event": "start-file", "playlist_entry_id": entry}),
+                    Instant::now() + COMMAND_TIMEOUT,
+                )
+                .await
+                .unwrap();
+                send_json(
+                    peer.get_mut(),
+                    &json!({"event": "file-loaded"}),
+                    Instant::now() + COMMAND_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            }
+            // The first start is observable, but its ensuing file-loaded must not be.
+            assert!(
+                matches!(events.recv().await.unwrap(), MpvEvent::Other(value)
+                if value["playlist_entry_id"] == 11)
+            );
+            assert!(
+                matches!(events.recv().await.unwrap(), MpvEvent::Other(value)
+                if value["playlist_entry_id"] == 12)
+            );
+            assert_eq!(
+                events.recv().await.unwrap(),
+                MpvEvent::FileLoaded { load_id: 87 }
+            );
+        })
+        .await
+        .unwrap();
+        drop(commands);
+        connection.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_owned_child_without_waiting_for_an_ipc_reply() {
+        let (player, _commands) = MpvPlayer::controlled_fake();
+        let process = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        player
+            .child
+            .register(process, &player.shutdown_tx.subscribe());
+        player.shutdown().await;
+        let mut process = player.child.0.lock().unwrap().take().unwrap();
+        let status = timeout(Duration::from_secs(1), process.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn windows_pipe_is_unique_and_uses_an_ascii_username() {
+        let first = windows_pipe_path("A.na 🚀-99");
+        let second = windows_pipe_path("A.na 🚀-99");
+        assert_ne!(first, second);
+        let first = first.to_str().unwrap();
+        assert!(first.is_ascii());
+        assert!(first.starts_with(r"\\.\pipe\cadence-mpv-Ana99-"));
+        assert!(windows_pipe_path("你好")
+            .to_str()
+            .unwrap()
+            .starts_with(r"\\.\pipe\cadence-mpv-default-"));
+    }
+
+    #[test]
+    fn only_the_first_windows_launch_gets_fifteen_seconds() {
+        let mut first_launch = true;
+        assert_eq!(
+            SOCKET_CONNECT_RETRY_DELAY * windows_pipe_attempts(&mut first_launch),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            SOCKET_CONNECT_RETRY_DELAY * windows_pipe_attempts(&mut first_launch),
+            Duration::from_secs(5)
+        );
+    }
+
     #[test]
     fn end_file_identity_ignores_old_entries_but_preserves_legacy_events() {
         assert!(stale_end_file(Some(3), &json!({"playlist_entry_id": 2})));
@@ -1149,8 +1529,14 @@ mod tests {
         let (event_tx, mut event_rx) = broadcast::channel(8);
         let mut status = MpvStatus::default();
 
-        let outcome =
-            MpvPlayer::handle_mpv_event("end-file", &message, &mut status, &status_tx, &event_tx);
+        let outcome = MpvPlayer::handle_mpv_event(
+            "end-file",
+            &message,
+            &mut status,
+            &status_tx,
+            &event_tx,
+            None,
+        );
         assert!(outcome.is_none(), "end-file must not close the connection");
 
         match event_rx.try_recv() {
@@ -1175,7 +1561,14 @@ mod tests {
         let (event_tx, mut event_rx) = broadcast::channel(8);
         let mut status = MpvStatus::default();
 
-        MpvPlayer::handle_mpv_event("end-file", &message, &mut status, &status_tx, &event_tx);
+        MpvPlayer::handle_mpv_event(
+            "end-file",
+            &message,
+            &mut status,
+            &status_tx,
+            &event_tx,
+            None,
+        );
 
         match event_rx.try_recv() {
             Ok(MpvEvent::EndFile { reason, error, .. }) => {

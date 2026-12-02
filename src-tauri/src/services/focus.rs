@@ -59,7 +59,7 @@ pub enum FocusEvent {
 }
 
 pub struct FocusEngine {
-    // Serializes config, phase/deadline changes, events and playback effects.
+    // Serializes config, phase/deadline changes and events.
     transition: Mutex<()>,
     state: RwLock<FocusState>,
     deadline: RwLock<Option<Instant>>,
@@ -192,8 +192,10 @@ impl FocusEngine {
     }
 
     pub async fn skip(&self) {
-        let _transition = self.transition.lock().await;
-        self.advance_phase(Instant::now()).await;
+        let transition = self.transition.lock().await;
+        let pause_audio = self.advance_phase(Instant::now()).await;
+        drop(transition);
+        self.pause_audio_on_break(pause_audio).await;
     }
 
     pub async fn set_auto_pause(&self, enabled: bool) {
@@ -231,12 +233,12 @@ impl FocusEngine {
         }
     }
 
-    // Caller holds transition through event publication and audio pause.
-    async fn advance_phase(&self, now: Instant) {
+    // Caller holds transition through event publication.
+    async fn advance_phase(&self, now: Instant) -> bool {
         let mut state = self.state.write().await;
         let finished_phase = state.phase;
         let next_phase = match finished_phase {
-            FocusPhase::Idle => return,
+            FocusPhase::Idle => return false,
             FocusPhase::Focus => {
                 state.sessions_completed += 1;
                 if state.sessions_completed % SESSIONS_UNTIL_LONG_BREAK == 0 {
@@ -275,17 +277,20 @@ impl FocusEngine {
             next_phase,
         });
 
-        if should_pause_audio && self.auto_pause.load(Ordering::SeqCst) {
-            tracing::info!("Focus session finished: auto-pausing playback for break");
-            let _ = self.orchestrator.pause().await;
-        }
-
-        let _ = self.state_tx.send(state.clone());
+        self.state_tx.send_replace(state.clone());
         let _ = self.event_tx.send(FocusEvent::PhaseStarted {
             phase: next_phase,
             total_seconds: total_secs,
         });
         let _ = self.event_tx.send(FocusEvent::StateUpdated(state.clone()));
+        should_pause_audio && state.auto_pause_on_break
+    }
+
+    async fn pause_audio_on_break(&self, pause_audio: bool) {
+        if pause_audio {
+            tracing::info!("Focus session finished: auto-pausing playback for break");
+            let _ = self.orchestrator.pause().await;
+        }
     }
 
     async fn run_ticker(&self) {
@@ -300,7 +305,7 @@ impl FocusEngine {
     }
 
     async fn tick_at(&self, now: Option<Instant>) {
-        let _transition = self.transition.lock().await;
+        let transition = self.transition.lock().await;
         let now = now.unwrap_or_else(Instant::now);
         let mut state = self.state.write().await;
         if !state.is_running {
@@ -310,7 +315,9 @@ impl FocusEngine {
         if let Some(target) = deadline {
             if now >= target {
                 drop(state);
-                self.advance_phase(now).await;
+                let pause_audio = self.advance_phase(now).await;
+                drop(transition);
+                self.pause_audio_on_break(pause_audio).await;
                 return;
             }
             state.remaining_seconds = target.duration_since(now).as_secs() as u32;
@@ -437,8 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_audio_pause_serializes_settings_and_expiry() {
-        use std::{future::Future, task::Poll};
+    async fn publishes_break_and_allows_transitions_while_audio_pause_is_pending() {
         let (mpv, mut commands) = MpvPlayer::controlled_fake();
         let mpv = Arc::new(mpv);
         let engine = FocusEngine::without_ticker(Arc::new(PlayerOrchestrator::new(
@@ -454,18 +460,28 @@ mod tests {
         let overlap = async {
             let (name, reply) = commands.recv().await.unwrap();
             assert_eq!(name, "pause");
-            let settings = engine.set_durations(120, 90, 180);
-            let expiry = engine.tick_at(Some(Instant::now() + Duration::from_secs(1000)));
-            tokio::pin!(settings, expiry);
-            std::future::poll_fn(|cx| {
-                assert!(settings.as_mut().poll(cx).is_pending());
-                assert!(expiry.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
+            tokio::time::timeout(Duration::from_secs(1), async {
+                assert_eq!(engine.get_state().await.phase, FocusPhase::ShortBreak);
+                assert!(matches!(
+                    events.try_recv().unwrap(),
+                    FocusEvent::PhaseEnded { .. }
+                ));
+                assert!(matches!(
+                    events.try_recv().unwrap(),
+                    FocusEvent::PhaseStarted { .. }
+                ));
+                assert!(
+                    matches!(events.try_recv().unwrap(), FocusEvent::StateUpdated(state)
+                    if state.phase == FocusPhase::ShortBreak)
+                );
+                engine.set_durations(120, 90, 180).await;
+                engine
+                    .tick_at(Some(Instant::now() + Duration::from_secs(1000)))
+                    .await;
             })
-            .await;
+            .await
+            .unwrap();
             reply.send(Ok(())).unwrap();
-            settings.await;
-            expiry.await;
         };
         tokio::join!(advance, overlap);
         let state = engine.get_state().await;
@@ -473,19 +489,13 @@ mod tests {
         assert_eq!(state.sessions_completed, 1);
         assert_eq!(state.total_seconds, 120);
         assert!(commands.try_recv().is_err());
-        let mut ended = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if let FocusEvent::PhaseEnded { phase, next_phase } = event {
-                ended.push((phase, next_phase));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            FocusEvent::PhaseEnded {
+                phase: FocusPhase::ShortBreak,
+                next_phase: FocusPhase::Focus
             }
-        }
-        assert_eq!(
-            ended,
-            vec![
-                (FocusPhase::Focus, FocusPhase::ShortBreak),
-                (FocusPhase::ShortBreak, FocusPhase::Focus)
-            ]
-        );
+        ));
     }
 
     #[tokio::test]
