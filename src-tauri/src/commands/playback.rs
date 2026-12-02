@@ -77,6 +77,14 @@ pub async fn play_queue_index(
 }
 
 #[tauri::command]
+pub async fn play_queue_item(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+    id: String,
+) -> Result<(), CadenceError> {
+    orchestrator.play_queue_item(&id).await
+}
+
+#[tauri::command]
 pub async fn pause(
     orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
 ) -> Result<(), CadenceError> {

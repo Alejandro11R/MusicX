@@ -57,7 +57,7 @@ impl CadenceError {
     /// and whether trying again makes sense. `Display` (used for logs,
     /// e.g. the `eprintln!` in yt_dlp::resolve_audio) keeps the full detail;
     /// this is deliberately a separate, shorter message.
-    fn user_message(&self) -> &'static str {
+    fn user_message(&self) -> &str {
         match self {
             CadenceError::YtDlpAuthRequired { .. } => {
                 "This video requires YouTube sign-in or has restrictions. Try another result."
@@ -82,7 +82,7 @@ impl CadenceError {
             CadenceError::MpvSerialize(_) | CadenceError::MpvCommand { .. } => {
                 "The audio player rejected that action."
             }
-            CadenceError::QueueError { .. } => "An error occurred in the playback queue.",
+            CadenceError::QueueError { message } => message,
             CadenceError::Lyrics { .. } => "No pudimos cargar la letra de este tema.",
         }
     }
@@ -150,5 +150,20 @@ impl From<CadenceError> for FrontendError {
             CadenceError::QueueError { message } => FrontendError::Unknown { message },
             CadenceError::Lyrics { message } => FrontendError::Unknown { message },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_errors_serialize_the_user_facing_message() -> Result<(), serde_json::Error> {
+        let message = "This queue item is no longer in the queue.";
+        let error = CadenceError::QueueError {
+            message: message.into(),
+        };
+        assert_eq!(serde_json::to_value(error)?, message);
+        Ok(())
     }
 }

@@ -224,6 +224,7 @@ pub fn run() {
             commands::playback::remove_from_queue,
             commands::playback::clear_queue,
             commands::playback::play_queue_index,
+            commands::playback::play_queue_item,
             commands::playback::set_audio_preset,
             commands::playback::set_speed,
             commands::playback::start_focus,
