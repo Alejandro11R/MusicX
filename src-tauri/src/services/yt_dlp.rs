@@ -27,18 +27,35 @@ struct YtDlpEntry {
     id: String,
     title: String,
     artist: Option<String>,
+    // En modo flat-playlist (búsqueda y Mix) yt-dlp deja `artist` vacío y el
+    // nombre viene en el canal: sin este respaldo ninguna canción tenía artista.
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
     duration: Option<f64>,
     #[serde(default)]
     ie_key: Option<String>,
 }
 
+/// Primer nombre no vacío entre artista, canal y uploader.
+fn entry_artist(entry: &YtDlpEntry) -> Option<String> {
+    [&entry.artist, &entry.channel, &entry.uploader]
+        .into_iter()
+        .flatten()
+        .map(|name| name.trim())
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 impl From<YtDlpEntry> for SearchResult {
     fn from(entry: YtDlpEntry) -> Self {
         let thumbnail_url = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", entry.id);
+        let artist = entry_artist(&entry);
         SearchResult {
             id: entry.id,
             title: entry.title,
-            artist: entry.artist,
+            artist,
             duration_seconds: entry.duration.unwrap_or(0.0) as u64,
             thumbnail_url,
         }
@@ -582,6 +599,30 @@ pub async fn resolve_audio(video_id: &str) -> Result<String, CadenceError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn flat_playlist_artist_falls_back_to_channel_then_uploader() {
+        let parse = |json: &str| {
+            super::SearchResult::from(serde_json::from_str::<super::YtDlpEntry>(json).unwrap())
+                .artist
+        };
+        // Salida real de `yt-dlp --flat-playlist -j "ytsearch1:..."`.
+        assert_eq!(
+            parse(
+                r#"{"id":"FGBhQbmPwH8","title":"One More Time","artist":null,"channel":"Daft Punk","uploader":"Daft Punk"}"#
+            ),
+            Some("Daft Punk".into())
+        );
+        assert_eq!(
+            parse(r#"{"id":"a","title":"t","artist":"Real Artist","channel":"Channel"}"#),
+            Some("Real Artist".into())
+        );
+        assert_eq!(
+            parse(r#"{"id":"a","title":"t","artist":"  ","uploader":"Uploader"}"#),
+            Some("Uploader".into())
+        );
+        assert_eq!(parse(r#"{"id":"a","title":"t"}"#), None);
+    }
+
     use super::*;
     use std::future::ready;
 
@@ -619,6 +660,8 @@ mod tests {
             id: "abc123".to_string(),
             title: "Some Track".to_string(),
             artist: None,
+            channel: None,
+            uploader: None,
             duration: Some(120.0),
             ie_key: Some("Youtube".to_string()),
         };
@@ -636,6 +679,8 @@ mod tests {
                 id: "abc123".to_string(),
                 title: "A Real Song".to_string(),
                 artist: None,
+                channel: None,
+                uploader: None,
                 duration: Some(200.0),
                 ie_key: Some("Youtube".to_string()),
             },
@@ -643,6 +688,8 @@ mod tests {
                 id: "UCRRmSKkhOKEO6vIBaxG-ejA".to_string(),
                 title: "Some Artist".to_string(),
                 artist: None,
+                channel: None,
+                uploader: None,
                 duration: None,
                 ie_key: Some("YoutubeTab".to_string()),
             },
@@ -790,6 +837,8 @@ mod tests {
             id: "abc123".into(),
             title: "Some Track".into(),
             artist: None,
+            channel: None,
+            uploader: None,
             duration: Some(120.0),
             ie_key: None,
         })];
