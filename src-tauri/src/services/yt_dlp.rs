@@ -247,10 +247,7 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     }
 
     // Caso 3: Es exactamente un ID de 11 caracteres típico de YouTube
-    if trimmed.len() == 11
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    if is_youtube_video_id(trimmed)
         && (trimmed.contains('-')
             || trimmed.contains('_')
             || (trimmed.chars().any(|c| c.is_ascii_uppercase())
@@ -260,6 +257,34 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     }
 
     None
+}
+
+pub(super) fn is_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn parse_search_results(stdout: &str) -> Result<Vec<SearchResult>, CadenceError> {
+    let entries = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<YtDlpEntry>(line).map_err(CadenceError::YtDlpParse))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| matches!(entry.ie_key.as_deref(), Some("Youtube") | None))
+        .map(SearchResult::from)
+        .collect())
+}
+
+fn radio_results(results: Vec<SearchResult>, seed_video_id: &str, limit: u32) -> Vec<SearchResult> {
+    results
+        .into_iter()
+        .filter(|track| track.id != seed_video_id && is_youtube_video_id(&track.id))
+        .take(limit as usize)
+        .collect()
 }
 
 impl YtDlpService {
@@ -299,6 +324,33 @@ impl YtDlpService {
             },
         )
         .await
+    }
+
+    pub async fn radio(
+        &self,
+        seed_video_id: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchResult>, CadenceError> {
+        if limit == 0 || !is_youtube_video_id(seed_video_id) {
+            return Ok(Vec::new());
+        }
+        let mix_url =
+            format!("https://www.youtube.com/watch?v={seed_video_id}&list=RD{seed_video_id}");
+        let playlist_end = limit.saturating_add(1).to_string();
+        let results = self
+            .execute(
+                self.run_yt_dlp_search(&[
+                    "--flat-playlist",
+                    "--yes-playlist",
+                    "--playlist-end",
+                    &playlist_end,
+                    "-j",
+                    &mix_url,
+                ]),
+                |_| {},
+            )
+            .await?;
+        Ok(radio_results(results, seed_video_id, limit))
     }
 
     /// Resuelve un video ID a URL de audio directa.
@@ -422,24 +474,7 @@ impl YtDlpService {
             return Err(self.annotate_execution_failure(stderr, args));
         }
 
-        // Parsear líneas JSON (flat-playlist -j)
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let entries = stdout
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str::<YtDlpEntry>(line).map_err(CadenceError::YtDlpParse))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let results = entries
-            .into_iter()
-            .filter(|entry| match entry.ie_key.as_deref() {
-                Some("Youtube") | None => true,
-                Some(_) => false,
-            })
-            .map(SearchResult::from)
-            .collect();
-
-        Ok(results)
+        parse_search_results(&String::from_utf8_lossy(&output.stdout))
     }
 
     /// Ejecuta yt-dlp para resolver audio URL.
@@ -549,6 +584,20 @@ pub async fn resolve_audio(video_id: &str) -> Result<String, CadenceError> {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn mix_fixture_excludes_seed_and_non_videos_and_respects_limit() {
+        let stdout = r#"
+{"id":"dQw4w9WgXcQ","title":"Seed","ie_key":"Youtube"}
+{"id":"channel1234","title":"Channel","ie_key":"YoutubeTab"}
+{"id":"nextTrack01","title":"Next","duration":125,"ie_key":"Youtube"}
+{"id":"nextTrack02","title":"Later","ie_key":null}
+"#;
+        let results = radio_results(parse_search_results(stdout).unwrap(), "dQw4w9WgXcQ", 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "nextTrack01");
+        assert_eq!(results[0].duration_seconds, 125);
+    }
 
     #[tokio::test]
     #[ignore = "requires live YouTube network access and yt-dlp"]

@@ -5,6 +5,7 @@ use crate::models::player_state::AudioPreset;
 use crate::models::search_result::SearchResult;
 use crate::services::focus::{FocusEngine, FocusState};
 use crate::services::orchestrator::{PlayerOrchestrator, QueueItem};
+use crate::services::session::LastSession;
 
 #[tauri::command]
 pub async fn play(
@@ -96,6 +97,29 @@ pub async fn resume(
     orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
 ) -> Result<(), CadenceError> {
     orchestrator.resume().await
+}
+
+#[tauri::command]
+pub async fn get_last_session(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+) -> Result<Option<LastSession>, CadenceError> {
+    Ok(orchestrator.get_last_session().await)
+}
+
+#[tauri::command]
+pub async fn resume_session(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+) -> Result<(), CadenceError> {
+    orchestrator.resume_session().await
+}
+
+#[tauri::command]
+pub async fn set_radio(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+    enabled: bool,
+) -> Result<(), CadenceError> {
+    orchestrator.set_radio(enabled).await;
+    Ok(())
 }
 
 #[tauri::command]

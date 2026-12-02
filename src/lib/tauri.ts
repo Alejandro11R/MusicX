@@ -42,10 +42,16 @@ export interface PlayerState {
   duration_seconds: number;
   volume: number;
   looping: boolean;
+  radio_enabled: boolean;
   /** false mientras el backend está reconectando con mpv. */
   connected: boolean;
   audio_preset?: AudioPreset;
   speed?: number;
+}
+
+export interface LastSession {
+  track: SearchResult;
+  position_seconds: number;
 }
 
 export interface HealthStatus {
@@ -122,6 +128,7 @@ export type OrchestratorEvent =
   | { type: "StateChanged"; data: PlaybackStatus }
   | { type: "ConnectionChanged"; data: { connected: boolean } }
   | { type: "QueueUpdated"; data: QueueItem[] }
+  | { type: "RadioChanged"; data: boolean }
   | { type: "AudioPresetChanged"; data: AudioPreset }
   | { type: "SpeedChanged"; data: number }
   | { type: "Progress"; data: { position_seconds: number; duration_seconds: number } };
@@ -142,6 +149,14 @@ export function resume(): Promise<void> {
   return invoke("resume");
 }
 
+export function getLastSession(): Promise<LastSession | null> {
+  return invoke("get_last_session");
+}
+
+export function resumeSession(): Promise<void> {
+  return invoke("resume_session");
+}
+
 export function stop(): Promise<void> {
   return invoke("stop");
 }
@@ -156,6 +171,10 @@ export function seek(positionSeconds: number): Promise<void> {
 
 export function setLoop(enabled: boolean): Promise<void> {
   return invoke("set_loop", { enabled });
+}
+
+export function setRadio(enabled: boolean): Promise<void> {
+  return invoke("set_radio", { enabled });
 }
 
 export function nextTrack(): Promise<void> {

@@ -48,10 +48,12 @@ pub enum MpvEvent {
     /// Cambió la posición de reproducción (evento periódico).
     PositionChanged {
         position_seconds: f64,
+        load_id: Option<u64>,
     },
     /// Cambió la duración del track actual.
     DurationChanged {
         duration_seconds: f64,
+        load_id: Option<u64>,
     },
     /// Cambió el volumen.
     VolumeChanged {
@@ -685,8 +687,8 @@ impl MpvPlayer {
                         reply: Some(reply), deadline, optimistic, load_id,
                     });
                     if clears_timeline {
-                        set_position(status, None, status_tx, event_tx);
-                        set_duration(status, None, status_tx, event_tx);
+                        set_position(status, None, status_tx);
+                        set_duration(status, None, status_tx);
                     }
                 }
 
@@ -727,7 +729,7 @@ impl MpvPlayer {
                             // no puede pisar cambios de un comando anterior.
                             if result.is_ok() {
                                 if let Some((name, value)) = pending.optimistic.take() {
-                                    apply_property(status, &name, &value, status_tx, event_tx);
+                                    apply_property(status, &name, &value, status_tx, event_tx, active_load);
                                 }
                                 if let Some(load_id) = pending.load_id {
                                     let entry = message["data"]["playlist_entry_id"].as_i64();
@@ -796,7 +798,7 @@ impl MpvPlayer {
                 });
                 let name = name?;
                 let data = message.get("data").cloned().unwrap_or(Value::Null);
-                apply_property(status, name, &data, status_tx, event_tx);
+                apply_property(status, name, &data, status_tx, event_tx, load_id);
                 None
             }
             "end-file" => {
@@ -809,8 +811,8 @@ impl MpvPlayer {
                     .to_string();
                 let error = end_file_error(message);
                 let position = status.position_seconds;
-                set_position(status, None, status_tx, event_tx);
-                set_duration(status, None, status_tx, event_tx);
+                set_position(status, None, status_tx);
+                set_duration(status, None, status_tx);
                 let _ = event_tx.send(MpvEvent::EndFile {
                     reason,
                     position_seconds: position,
@@ -826,8 +828,8 @@ impl MpvPlayer {
                 None
             }
             "idle" => {
-                set_position(status, None, status_tx, event_tx);
-                set_duration(status, None, status_tx, event_tx);
+                set_position(status, None, status_tx);
+                set_duration(status, None, status_tx);
                 None
             }
             "shutdown" => Some(ConnectionOutcome::Lost),
@@ -1102,6 +1104,7 @@ fn apply_property(
     value: &Value,
     status_tx: &watch::Sender<MpvStatus>,
     event_tx: &broadcast::Sender<MpvEvent>,
+    load_id: Option<u64>,
 ) {
     match name {
         "pause" => {
@@ -1116,7 +1119,13 @@ fn apply_property(
         }
         "time-pos" => {
             if let Some(position) = value.as_f64() {
-                set_position(status, Some(position.max(0.0)), status_tx, event_tx);
+                let position_seconds = position.max(0.0);
+                if set_position(status, Some(position_seconds), status_tx) {
+                    let _ = event_tx.send(MpvEvent::PositionChanged {
+                        position_seconds,
+                        load_id,
+                    });
+                }
             }
         }
         "duration" => {
@@ -1126,7 +1135,14 @@ fn apply_property(
                 } else {
                     None
                 };
-                set_duration(status, duration, status_tx, event_tx);
+                if set_duration(status, duration, status_tx) {
+                    if let Some(duration_seconds) = duration {
+                        let _ = event_tx.send(MpvEvent::DurationChanged {
+                            duration_seconds,
+                            load_id,
+                        });
+                    }
+                }
             }
         }
         "loop-file" => {
@@ -1173,30 +1189,26 @@ fn set_position(
     status: &mut MpvStatus,
     position: Option<f64>,
     status_tx: &watch::Sender<MpvStatus>,
-    event_tx: &broadcast::Sender<MpvEvent>,
-) {
+) -> bool {
     if status.position_seconds != position {
         status.position_seconds = position;
         let _ = status_tx.send(status.clone());
-        if let Some(position_seconds) = position {
-            let _ = event_tx.send(MpvEvent::PositionChanged { position_seconds });
-        }
+        return true;
     }
+    false
 }
 
 fn set_duration(
     status: &mut MpvStatus,
     duration: Option<f64>,
     status_tx: &watch::Sender<MpvStatus>,
-    event_tx: &broadcast::Sender<MpvEvent>,
-) {
+) -> bool {
     if status.duration_seconds != duration {
         status.duration_seconds = duration;
         let _ = status_tx.send(status.clone());
-        if let Some(duration_seconds) = duration {
-            let _ = event_tx.send(MpvEvent::DurationChanged { duration_seconds });
-        }
+        return true;
     }
+    false
 }
 
 fn set_loop(
@@ -1478,7 +1490,14 @@ mod tests {
         let (event_tx, mut event_rx) = broadcast::channel(16);
         let mut status = MpvStatus::default();
 
-        apply_property(&mut status, "volume", &json!(42.0), &status_tx, &event_tx);
+        apply_property(
+            &mut status,
+            "volume",
+            &json!(42.0),
+            &status_tx,
+            &event_tx,
+            None,
+        );
         assert!((status.volume - 42.0).abs() < f64::EPSILON);
         assert!((status_rx.borrow().volume - 42.0).abs() < f64::EPSILON);
         assert!(matches!(
@@ -1492,10 +1511,18 @@ mod tests {
             &json!("inf"),
             &status_tx,
             &event_tx,
+            None,
         );
         assert!(status.looping);
 
-        apply_property(&mut status, "pause", &json!(true), &status_tx, &event_tx);
+        apply_property(
+            &mut status,
+            "pause",
+            &json!(true),
+            &status_tx,
+            &event_tx,
+            None,
+        );
         assert!(status.paused);
 
         apply_property(
@@ -1504,6 +1531,7 @@ mod tests {
             &json!(f64::INFINITY),
             &status_tx,
             &event_tx,
+            None,
         );
         assert_eq!(status.duration_seconds, None);
     }

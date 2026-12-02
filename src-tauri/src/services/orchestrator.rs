@@ -1,20 +1,27 @@
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 use crate::errors::CadenceError;
 use crate::models::player_state::{AudioPreset, PlaybackStatus, PlayerState};
 use crate::models::search_result::SearchResult;
 use crate::services::mpv_event::{MpvEvent, MpvPlayer, MpvStatus};
-use crate::services::yt_dlp::YtDlpService;
+use crate::services::session::{LastSession, SessionSnapshot, SessionStore};
+use crate::services::yt_dlp::{is_youtube_video_id, YtDlpService};
 
 /// Cuántas veces intentamos resolver de nuevo la URL de un track cuando
 /// mpv falla al abrirlo (típicamente un 403 por URL firmada expirada).
 const MAX_URL_RETRIES: u32 = 2;
 const URL_RETRY_DELAY: Duration = Duration::from_millis(350);
+const RADIO_BATCH: usize = 10;
+const RADIO_HISTORY: usize = 50;
+const SESSION_DEBOUNCE: Duration = Duration::from_secs(2);
+const SESSION_PROGRESS: Duration = Duration::from_secs(10);
 
 /// Controlador de playback rápido (pause, resume, seek, volume, loop).
 /// No hace operaciones pesadas (yt-dlp).
@@ -86,6 +93,17 @@ pub struct TrackResolver {
     yt_dlp: Arc<YtDlpService>,
     #[cfg(test)]
     gate: Option<Arc<ResolutionGate>>,
+    #[cfg(test)]
+    radio_fixture: Option<Arc<RadioFixture>>,
+}
+
+#[cfg(test)]
+struct RadioFixture {
+    results: Vec<SearchResult>,
+    failure: bool,
+    gate: Option<ResolutionGate>,
+    calls: AtomicU32,
+    completed: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -100,10 +118,16 @@ impl TrackResolver {
             yt_dlp,
             #[cfg(test)]
             gate: None,
+            #[cfg(test)]
+            radio_fixture: None,
         }
     }
 
     pub async fn resolve_audio(&self, video_id: &str) -> Result<String, CadenceError> {
+        #[cfg(test)]
+        if self.radio_fixture.is_some() && is_youtube_video_id(video_id) {
+            return Ok(format!("https://audio.test/{video_id}"));
+        }
         #[cfg(test)]
         if video_id == "local:/blocked.wav" {
             if let Some(gate) = &self.gate {
@@ -135,6 +159,25 @@ impl TrackResolver {
 
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchResult>, CadenceError> {
         self.yt_dlp.search(query, limit).await
+    }
+
+    async fn radio(&self, seed: &str, limit: u32) -> Result<Vec<SearchResult>, CadenceError> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.radio_fixture {
+            fixture.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &fixture.gate {
+                gate.entered.notify_one();
+                if let Ok(permit) = gate.release.acquire().await {
+                    permit.forget();
+                }
+            }
+            return if fixture.failure {
+                Err(CadenceError::YtDlpTimeout)
+            } else {
+                Ok(fixture.results.clone())
+            };
+        }
+        self.yt_dlp.radio(seed, limit).await
     }
 
     /// Descarta la URL cacheada de un video para forzar una resolución nueva.
@@ -176,6 +219,7 @@ pub enum OrchestratorEvent {
         connected: bool,
     },
     QueueUpdated(Vec<QueueItem>),
+    RadioChanged(bool),
     AudioPresetChanged(crate::models::player_state::AudioPreset),
     SpeedChanged(f64),
     /// Tick periódico para mover la barra de progreso sin polling desde el
@@ -199,6 +243,20 @@ fn load_f64(atomic: &AtomicU64) -> f64 {
 /// cargar. `"quit"` llega al apagar mpv y tampoco es un final real.
 fn is_abort_reason(reason: &str) -> bool {
     matches!(reason, "stop" | "quit")
+}
+
+struct RadioRequest {
+    intent: u64,
+    // EOF can take over a request that was started to prefill the queue.
+    autoplay: Arc<AtomicBool>,
+}
+
+struct SessionSeek {
+    intent: u64,
+    load_id: u64,
+    last: LastSession,
+    file_loaded: bool,
+    duration: Option<f64>,
 }
 
 /// Orquestador principal: coordina controller, resolver, estado y eventos.
@@ -232,12 +290,17 @@ pub struct PlayerOrchestrator {
     loaded_intent: AtomicU64,
     effects: Mutex<()>,
     queue_id_counter: AtomicU64,
+    radio_enabled: AtomicBool,
+    radio_request: Mutex<Option<RadioRequest>>,
+    recent_video_ids: Mutex<VecDeque<String>>,
+    session: Option<SessionStore>,
+    session_seek: Mutex<Option<SessionSeek>>,
     // Desired settings are retained for restoration even if an IPC command fails.
     desired_audio_preset: RwLock<AudioPreset>,
     desired_speed: AtomicU64,
     applied_audio_preset: RwLock<AudioPreset>,
     applied_speed: AtomicU64,
-    mpv_events: broadcast::Receiver<MpvEvent>,
+    mpv_events: Mutex<broadcast::Receiver<MpvEvent>>,
     _mpv_status_rx: watch::Receiver<MpvStatus>,
     lyrics: Option<Arc<crate::services::lyrics::LyricsService>>,
 }
@@ -281,11 +344,16 @@ impl PlayerOrchestrator {
             loaded_intent: AtomicU64::new(0),
             effects: Mutex::new(()),
             queue_id_counter: AtomicU64::new(1),
+            radio_enabled: AtomicBool::new(false),
+            radio_request: Mutex::new(None),
+            recent_video_ids: Mutex::new(VecDeque::with_capacity(RADIO_HISTORY)),
+            session: None,
+            session_seek: Mutex::new(None),
             desired_audio_preset: RwLock::new(AudioPreset::Normal),
             desired_speed: AtomicU64::new(1.0f64.to_bits()),
             applied_audio_preset: RwLock::new(AudioPreset::Normal),
             applied_speed: AtomicU64::new(1.0f64.to_bits()),
-            mpv_events,
+            mpv_events: Mutex::new(mpv_events),
             _mpv_status_rx: mpv_status_rx,
             lyrics,
         }
@@ -293,10 +361,7 @@ impl PlayerOrchestrator {
 
     /// Inicia el loop de eventos de mpv -> orquestador.
     pub fn spawn_event_loop(self: Arc<Self>) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            this.run_event_loop().await;
-        });
+        tokio::spawn(self.run_event_loop());
     }
 
     /// Emite `Progress` a 2 Hz mientras hay un track cargado. Así la barra de
@@ -319,8 +384,163 @@ impl PlayerOrchestrator {
         });
     }
 
+    async fn with_restored_session(mut self, path: PathBuf) -> Self {
+        let read_path = path.clone();
+        let snapshot = tokio::task::spawn_blocking(move || SessionSnapshot::load(&read_path)).await;
+        let mut last = None;
+        if let Ok(Some(snapshot)) = snapshot {
+            let queue = snapshot
+                .queue
+                .into_iter()
+                .map(|track| self.new_queue_item(track))
+                .collect();
+            *self.queue.get_mut() = queue;
+            let volume = snapshot.volume.clamp(0.0, 100.0);
+            store_f64(&self.desired_volume, volume);
+            self.radio_enabled
+                .store(snapshot.radio_enabled, Ordering::SeqCst);
+            last = snapshot.last_track.map(|track| LastSession {
+                track,
+                position_seconds: snapshot.last_position_seconds.max(0.0),
+            });
+            if self.is_connected() {
+                if let Err(err) = self.controller.set_volume(volume).await {
+                    tracing::warn!(error = %err, "could not restore session volume");
+                }
+            }
+        }
+        self.session = Some(SessionStore::new(path, last));
+        self
+    }
+
+    async fn run_session_saves(self: Arc<Self>) {
+        let Some(session) = &self.session else { return };
+        let mut progress =
+            tokio::time::interval_at(Instant::now() + SESSION_PROGRESS, SESSION_PROGRESS);
+        progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let debounce = sleep(SESSION_DEBOUNCE);
+        tokio::pin!(debounce);
+        let mut dirty = false;
+        while !session.closed.load(Ordering::SeqCst) {
+            tokio::select! {
+                _ = session.changed.notified() => {
+                    dirty = true;
+                    debounce.as_mut().reset(Instant::now() + SESSION_DEBOUNCE);
+                }
+                _ = &mut debounce, if dirty => {
+                    dirty = false;
+                    self.save_session(false).await;
+                }
+                _ = progress.tick() => {
+                    let playing = *self.mode.read().await == PlayerMode::Playing;
+                    if playing {
+                        self.save_session(false).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn session_changed(&self) {
+        if let Some(session) = &self.session {
+            session.changed.notify_one();
+        }
+    }
+
+    async fn save_session(&self, final_save: bool) {
+        let Some(session) = &self.session else { return };
+        if final_save {
+            session.closed.store(true, Ordering::SeqCst);
+            session.changed.notify_one();
+        }
+        let _saving = session.saving.lock().await;
+        if final_save || !session.closed.load(Ordering::SeqCst) {
+            let queue = self
+                .queue
+                .read()
+                .await
+                .iter()
+                .map(|item| item.track.clone())
+                .collect();
+            let last = session.last.read().await.clone();
+            let snapshot = SessionSnapshot::new(
+                queue,
+                load_f64(&self.desired_volume),
+                last,
+                self.radio_enabled.load(Ordering::SeqCst),
+            );
+            session.write(snapshot).await;
+        }
+    }
+
+    async fn remember_position(&self, position: f64) {
+        if let Some(session) = &self.session {
+            let current = self.current_track.read().await;
+            if let Some(last) = session.last.write().await.as_mut() {
+                if current.as_ref() == Some(&last.track) {
+                    last.position_seconds = position;
+                }
+            }
+        }
+    }
+
+    pub async fn get_last_session(&self) -> Option<LastSession> {
+        let last = self.session.as_ref()?.last.read().await.clone()?;
+        last.is_available().then_some(last)
+    }
+
+    pub async fn resume_session(&self) -> Result<(), CadenceError> {
+        let expected = self.intent.load(Ordering::SeqCst);
+        let Some(last) = self.get_last_session().await else {
+            return Ok(());
+        };
+        let Some(intent) = self.begin_intent(Some(expected)) else {
+            return Ok(());
+        };
+        self.play_with_intent(last.track.clone(), None, intent, Some(last))
+            .await
+    }
+
+    // Only seek after mpv loads the intended file. A newer play or Stop owns
+    // playback even if its URL is still resolving.
+    async fn apply_session_seek(&self, load_id: u64, file_loaded: bool, duration: Option<f64>) {
+        let mut pending = self.session_seek.lock().await;
+        let Some(seek) = pending.as_mut() else { return };
+        if !self.owns(seek.intent) || seek.load_id != load_id {
+            *pending = None;
+            return;
+        }
+        seek.file_loaded |= file_loaded;
+        if let Some(duration) = duration.filter(|duration| duration.is_finite() && *duration > 0.0)
+        {
+            seek.duration = Some(duration);
+        }
+        if !seek.file_loaded {
+            return;
+        }
+        let Some(duration) = seek.duration else {
+            return;
+        };
+        let target = seek.last.seek_position(duration);
+        let intent = seek.intent;
+        *pending = None;
+        if let Some(position) = target.filter(|_| self.owns(intent)) {
+            match self.controller.seek(position).await {
+                Ok(()) => {
+                    store_f64(&self.last_position, position);
+                    self.remember_position(position).await;
+                    self.session_changed();
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not seek to saved session position")
+                }
+            }
+        }
+    }
+
     async fn run_event_loop(self: Arc<Self>) {
-        let mut events = self.mpv_events.resubscribe();
+        // Keep events arriving during startup, including a lenient reconnect.
+        let mut events = self.mpv_events.lock().await;
         loop {
             match events.recv().await {
                 Ok(event) => self.handle_mpv_event(event).await,
@@ -336,9 +556,33 @@ impl PlayerOrchestrator {
     async fn handle_mpv_event(self: &Arc<Self>, event: MpvEvent) {
         use MpvEvent::*;
         match event {
-            PositionChanged { position_seconds } => {
-                if position_seconds.is_finite() && position_seconds >= 0.0 {
+            PositionChanged {
+                position_seconds,
+                load_id,
+            } => {
+                if position_seconds.is_finite()
+                    && position_seconds >= 0.0
+                    && load_id.is_none_or(|id| id == self.load_id.load(Ordering::SeqCst))
+                {
                     store_f64(&self.last_position, position_seconds);
+                    if self.session.is_some() {
+                        let _effects = self.effects.lock().await;
+                        if load_id == Some(self.load_id.load(Ordering::SeqCst)) {
+                            self.remember_position(position_seconds).await;
+                        }
+                    }
+                }
+            }
+            DurationChanged {
+                duration_seconds,
+                load_id,
+            } if self.session.is_some() => {
+                let _effects = self.effects.lock().await;
+                if let Some(load_id) =
+                    load_id.filter(|id| *id == self.load_id.load(Ordering::SeqCst))
+                {
+                    self.apply_session_seek(load_id, false, Some(duration_seconds))
+                        .await;
                 }
             }
             PauseChanged { paused } => {
@@ -363,6 +607,9 @@ impl PlayerOrchestrator {
                     && self.load_id.load(Ordering::SeqCst) == load_id
                 {
                     self.recovery_attempts.store(0, Ordering::SeqCst);
+                    if self.session.is_some() {
+                        self.apply_session_seek(load_id, true, None).await;
+                    }
                 }
             }
             EndFile {
@@ -401,7 +648,7 @@ impl PlayerOrchestrator {
     }
 
     async fn handle_end_file(
-        &self,
+        self: &Arc<Self>,
         reason: String,
         error: Option<String>,
         load_id: Option<u64>,
@@ -422,6 +669,7 @@ impl PlayerOrchestrator {
             }
             if let Some(position) = position_seconds.filter(|p| p.is_finite() && *p >= 0.0) {
                 store_f64(&self.last_position, position);
+                self.remember_position(position).await;
             }
             (intent, self.current_track.read().await.clone())
         };
@@ -443,23 +691,46 @@ impl PlayerOrchestrator {
             });
         }
 
-        // Si el tema terminó normalmente y no estamos en bucle, intentamos auto-avanzar la cola
+        // Si el tema terminó normalmente y no estamos en bucle, intentamos auto-avanzar la cola.
         if reason == "eof" && !self.desired_loop.load(Ordering::SeqCst) {
-            if let Ok(()) = self.next_owned(Some(intent)).await {
-                if self.current_track.read().await.is_some() {
-                    return;
-                }
+            let _effects = self.effects.lock().await;
+            if !self.owns(intent) {
+                return;
             }
+            let next = self.next_queue_item(&self.queue.read().await).await;
+            if let Some(item) = next {
+                drop(_effects);
+                let _ = self
+                    .play_entry_owned(item.track, Some(item.id), Some(intent))
+                    .await;
+                return;
+            }
+            if let Some(seed) = track.filter(|track| self.can_start_radio(&track.id)) {
+                self.clear_finished_track().await;
+                self.start_radio_refill(seed.id, intent, true).await;
+                return;
+            }
+            drop(_effects);
+            let _ = self.stop_owned(Some(intent)).await;
+            return;
         }
 
         let _effects = self.effects.lock().await;
         if !self.owns(intent) {
             return;
         }
+        self.clear_finished_track().await;
+    }
+
+    async fn clear_finished_track(&self) {
         *self.current_track.write().await = None;
+        if self.session.is_some() {
+            *self.session_seek.lock().await = None;
+        }
         self.desired_paused.store(false, Ordering::SeqCst);
         store_f64(&self.last_position, 0.0);
         self.set_mode(PlayerMode::Stopped).await;
+        self.session_changed();
     }
 
     /// Una URL firmada caducó o el stream falló: invalidamos caché, resolvemos
@@ -510,10 +781,7 @@ impl PlayerOrchestrator {
                 }
                 let attempt = self.recovery_attempts.load(Ordering::SeqCst);
                 if attempt >= MAX_URL_RETRIES {
-                    *self.current_track.write().await = None;
-                    self.desired_paused.store(false, Ordering::SeqCst);
-                    store_f64(&self.last_position, 0.0);
-                    self.set_mode(PlayerMode::Stopped).await;
+                    self.clear_finished_track().await;
                     let _ = self.event_tx.send(OrchestratorEvent::PlaybackError(
                         "Couldn't restore playback. Try playing the track again.".into(),
                     ));
@@ -663,6 +931,16 @@ impl PlayerOrchestrator {
         let Some(intent) = self.begin_intent(expected) else {
             return Ok(());
         };
+        self.play_with_intent(track, entry_id, intent, None).await
+    }
+
+    async fn play_with_intent(
+        &self,
+        track: SearchResult,
+        entry_id: Option<String>,
+        intent: u64,
+        session_resume: Option<LastSession>,
+    ) -> Result<(), CadenceError> {
         {
             let mut pending = self.pending_queue_entry.write().await;
             if !self.owns(intent) {
@@ -747,6 +1025,7 @@ impl PlayerOrchestrator {
             Err(err) => {
                 *self.current_track.write().await = None;
                 self.set_mode(PlayerMode::Stopped).await;
+                self.session_changed();
                 return Err(err);
             }
         };
@@ -768,6 +1047,33 @@ impl PlayerOrchestrator {
 
         if !self.owns(intent) {
             return Ok(());
+        }
+        if let Some(session) = &self.session {
+            let position_seconds = session_resume
+                .as_ref()
+                .map_or(0.0, |last| last.position_seconds);
+            *session.last.write().await = Some(LastSession {
+                track: track.clone(),
+                position_seconds,
+            });
+            *self.session_seek.lock().await = session_resume
+                .filter(|last| last.position_seconds > 5.0)
+                .map(|last| SessionSeek {
+                    intent,
+                    load_id: self.load_id.load(Ordering::SeqCst),
+                    last,
+                    file_loaded: false,
+                    duration: None,
+                });
+            self.session_changed();
+        }
+        if is_youtube_video_id(&track.id) && !Path::new(&track.id).is_file() {
+            let mut history = self.recent_video_ids.lock().await;
+            history.retain(|id| id != &track.id);
+            if history.len() == RADIO_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(track.id.clone());
         }
         self.publish_pause_mode(paused).await;
         let _ = self
@@ -844,19 +1150,28 @@ impl PlayerOrchestrator {
         self.desired_paused.store(false, Ordering::SeqCst);
         store_f64(&self.last_position, 0.0);
         *self.current_track.write().await = None;
+        self.session_changed();
         self.controller.stop().await?;
         self.set_mode(PlayerMode::Stopped).await;
         Ok(())
     }
 
     pub async fn set_volume(&self, level: f64) -> Result<(), CadenceError> {
-        let level = level.clamp(0.0, 100.0);
+        let level = if level.is_nan() {
+            load_f64(&self.desired_volume)
+        } else {
+            level.clamp(0.0, 100.0)
+        };
         store_f64(&self.desired_volume, level);
+        self.session_changed();
         self.controller.set_volume(level).await
     }
 
     pub async fn seek(&self, position_seconds: f64) -> Result<(), CadenceError> {
         let intent = self.intent.load(Ordering::SeqCst);
+        if self.session.is_some() {
+            *self.session_seek.lock().await = None;
+        }
         let position = position_seconds.max(0.0);
         store_f64(&self.last_position, position);
         match self.controller.seek(position).await {
@@ -881,53 +1196,194 @@ impl PlayerOrchestrator {
         self.controller.set_loop(enabled).await
     }
 
+    pub async fn set_radio(self: &Arc<Self>, enabled: bool) {
+        let _effects = self.effects.lock().await;
+        if self.radio_enabled.swap(enabled, Ordering::SeqCst) == enabled {
+            return;
+        }
+        *self.radio_request.lock().await = None;
+        let _ = self.event_tx.send(OrchestratorEvent::RadioChanged(enabled));
+        self.session_changed();
+
+        let intent = self.intent.load(Ordering::SeqCst);
+        if enabled
+            && self.loaded_intent.load(Ordering::SeqCst) == intent
+            && *self.mode.read().await == PlayerMode::Playing
+            && self.queue.read().await.is_empty()
+        {
+            let seed = self.current_track.read().await.clone();
+            if let Some(seed) = seed.filter(|track| self.can_start_radio(&track.id)) {
+                self.start_radio_refill(seed.id, intent, false).await;
+            }
+        }
+    }
+
+    fn can_start_radio(&self, seed: &str) -> bool {
+        self.radio_enabled.load(Ordering::SeqCst)
+            && !self.desired_loop.load(Ordering::SeqCst)
+            && is_youtube_video_id(seed)
+            && !Path::new(seed).is_file()
+    }
+
+    // The caller holds effects. Replace obsolete requests without waiting for yt-dlp.
+    async fn start_radio_refill(self: &Arc<Self>, seed: String, intent: u64, autoplay: bool) {
+        let mut request = self.radio_request.lock().await;
+        if let Some(request) = request.as_ref().filter(|request| request.intent == intent) {
+            if autoplay {
+                request.autoplay.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        let autoplay = Arc::new(AtomicBool::new(autoplay));
+        *request = Some(RadioRequest {
+            intent,
+            autoplay: autoplay.clone(),
+        });
+
+        let player = self.clone();
+        tokio::spawn(async move {
+            let results = player
+                .resolver
+                .radio(&seed, (RADIO_HISTORY + RADIO_BATCH) as u32)
+                .await;
+            player
+                .finish_radio_refill(&seed, intent, autoplay, results)
+                .await;
+            #[cfg(test)]
+            if let Some(fixture) = &player.resolver.radio_fixture {
+                fixture.completed.notify_one();
+            }
+        });
+    }
+
+    async fn finish_radio_refill(
+        &self,
+        seed: &str,
+        intent: u64,
+        autoplay: Arc<AtomicBool>,
+        results: Result<Vec<SearchResult>, CadenceError>,
+    ) {
+        let _effects = self.effects.lock().await;
+        let mut queue = self.queue.write().await;
+        {
+            let mut request = self.radio_request.lock().await;
+            if !request
+                .as_ref()
+                .is_some_and(|request| Arc::ptr_eq(&request.autoplay, &autoplay))
+            {
+                return;
+            }
+            *request = None;
+        }
+        let autoplay = autoplay.load(Ordering::SeqCst);
+        if !self.owns(intent)
+            || !self.can_start_radio(seed)
+            || if autoplay {
+                self.next_queue_item(&queue).await.is_some()
+            } else {
+                !queue.is_empty()
+            }
+        {
+            return;
+        }
+
+        let tracks = match results {
+            Ok(tracks) => tracks,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not fetch radio tracks");
+                self.report_radio_error(intent);
+                return;
+            }
+        };
+        let mut seen: HashSet<String> =
+            self.recent_video_ids.lock().await.iter().cloned().collect();
+        seen.insert(seed.to_owned());
+        let additions: Vec<_> = tracks
+            .into_iter()
+            .filter(|track| seen.insert(track.id.clone()))
+            .take(RADIO_BATCH)
+            .map(|track| self.new_queue_item(track))
+            .collect();
+        let Some(first) = additions.first().cloned() else {
+            self.report_radio_error(intent);
+            return;
+        };
+        let play_intent = if autoplay {
+            let Some(intent) = self.begin_intent(Some(intent)) else {
+                return;
+            };
+            Some(intent)
+        } else {
+            if !self.owns(intent) {
+                return;
+            }
+            None
+        };
+        queue.extend(additions);
+        self.queue_changed(&queue);
+        drop(queue);
+        drop(_effects);
+
+        if let Some(intent) = play_intent {
+            if let Err(err) = self
+                .play_with_intent(first.track, Some(first.id), intent, None)
+                .await
+            {
+                tracing::warn!(error = %err, "could not play first radio track");
+                self.report_radio_error(intent);
+            }
+        } else {
+            self.prefetch_next_track().await;
+        }
+    }
+
+    fn report_radio_error(&self, intent: u64) {
+        if self.owns(intent) {
+            let _ = self.event_tx.send(OrchestratorEvent::PlaybackError(
+                "No se pudo continuar la radio.".into(),
+            ));
+        }
+    }
+
     /// Salta al siguiente tema en la cola.
     pub async fn next(&self) -> Result<(), CadenceError> {
         self.next_owned(None).await
     }
 
     async fn next_owned(&self, expected: Option<u64>) -> Result<(), CadenceError> {
-        let next_track = {
-            let queue = self.queue.read().await;
-            if queue.is_empty() {
-                None
-            } else {
-                let current_idx = self.current_queue_index.read().await;
-                let pending = self.pending_queue_entry.read().await;
-                let pending_idx = pending
-                    .as_ref()
-                    .and_then(|(_, id)| queue.iter().position(|item| item.id == *id));
-                let next_idx = match pending_idx.or(*current_idx) {
-                    Some(idx) => {
-                        let candidate =
-                            if pending_idx.is_none() && self.queue_gap.load(Ordering::SeqCst) {
-                                idx
-                            } else {
-                                idx + 1
-                            };
-                        if candidate < queue.len() {
-                            candidate
-                        } else if self.desired_loop.load(Ordering::SeqCst) {
-                            0
-                        } else {
-                            drop(pending);
-                            drop(current_idx);
-                            drop(queue);
-                            return self.stop_owned(expected).await;
-                        }
-                    }
-                    None => 0,
-                };
-                Some(queue[next_idx].clone())
-            }
-        };
-
+        let next_track = self.next_queue_item(&self.queue.read().await).await;
         if let Some(item) = next_track {
             self.play_entry_owned(item.track, Some(item.id), expected)
                 .await
         } else {
             self.stop_owned(expected).await
         }
+    }
+
+    async fn next_queue_item(&self, queue: &[QueueItem]) -> Option<QueueItem> {
+        if queue.is_empty() {
+            return None;
+        }
+        let current_idx = self.current_queue_index.read().await;
+        let pending = self.pending_queue_entry.read().await;
+        let pending_idx = pending
+            .as_ref()
+            .and_then(|(_, id)| queue.iter().position(|item| item.id == *id));
+        let next_idx = match pending_idx.or(*current_idx) {
+            Some(idx) if pending_idx.is_none() && self.queue_gap.load(Ordering::SeqCst) => idx,
+            Some(idx) => idx + 1,
+            None => 0,
+        };
+        queue
+            .get(next_idx)
+            .or_else(|| {
+                if self.desired_loop.load(Ordering::SeqCst) {
+                    queue.first()
+                } else {
+                    None
+                }
+            })
+            .cloned()
     }
 
     /// Retrocede al tema anterior en la cola o reinicia si lleva más de 3 segundos.
@@ -966,8 +1422,7 @@ impl PlayerOrchestrator {
         self.queue.read().await.clone()
     }
 
-    pub async fn add_to_queue(&self, track: SearchResult) -> QueueItem {
-        let mut queue = self.queue.write().await;
+    fn new_queue_item(&self, track: SearchResult) -> QueueItem {
         let counter = self.queue_id_counter.fetch_add(1, Ordering::SeqCst);
         let id = format!(
             "q_{}_{}",
@@ -977,11 +1432,21 @@ impl PlayerOrchestrator {
                 .as_secs(),
             counter
         );
-        let item = QueueItem { id, track };
-        queue.push(item.clone());
+        QueueItem { id, track }
+    }
+
+    fn queue_changed(&self, queue: &[QueueItem]) {
         let _ = self
             .event_tx
-            .send(OrchestratorEvent::QueueUpdated(queue.clone()));
+            .send(OrchestratorEvent::QueueUpdated(queue.to_vec()));
+        self.session_changed();
+    }
+
+    pub async fn add_to_queue(&self, track: SearchResult) -> QueueItem {
+        let mut queue = self.queue.write().await;
+        let item = self.new_queue_item(track);
+        queue.push(item.clone());
+        self.queue_changed(&queue);
         drop(queue);
         self.prefetch_next_track().await;
         item
@@ -989,25 +1454,14 @@ impl PlayerOrchestrator {
 
     pub async fn add_to_queue_next(&self, track: SearchResult) -> QueueItem {
         let mut queue = self.queue.write().await;
-        let counter = self.queue_id_counter.fetch_add(1, Ordering::SeqCst);
-        let id = format!(
-            "q_{}_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            counter
-        );
-        let item = QueueItem { id, track };
+        let item = self.new_queue_item(track);
         let insert_idx = match *self.current_queue_index.read().await {
             Some(idx) if self.queue_gap.load(Ordering::SeqCst) => idx.min(queue.len()),
             Some(idx) => (idx + 1).min(queue.len()),
             None => queue.len(),
         };
         queue.insert(insert_idx, item.clone());
-        let _ = self
-            .event_tx
-            .send(OrchestratorEvent::QueueUpdated(queue.clone()));
+        self.queue_changed(&queue);
         drop(queue);
         self.prefetch_next_track().await;
         item
@@ -1079,9 +1533,7 @@ impl PlayerOrchestrator {
                     self.queue_gap.store(true, Ordering::SeqCst);
                 }
             }
-            let _ = self
-                .event_tx
-                .send(OrchestratorEvent::QueueUpdated(queue.clone()));
+            self.queue_changed(&queue);
             true
         } else {
             false
@@ -1090,10 +1542,11 @@ impl PlayerOrchestrator {
 
     pub async fn clear_queue(&self) {
         let mut queue = self.queue.write().await;
+        *self.radio_request.lock().await = None;
         queue.clear();
         *self.current_queue_index.write().await = None;
         self.queue_gap.store(false, Ordering::SeqCst);
-        let _ = self.event_tx.send(OrchestratorEvent::QueueUpdated(vec![]));
+        self.queue_changed(&queue);
     }
 
     pub async fn play_queue_index(&self, index: usize) -> Result<(), CadenceError> {
@@ -1152,6 +1605,7 @@ impl PlayerOrchestrator {
             duration_seconds,
             volume: load_f64(&self.desired_volume),
             looping: self.desired_loop.load(Ordering::SeqCst),
+            radio_enabled: self.radio_enabled.load(Ordering::SeqCst),
             connected: mpv_status.connected,
             audio_preset: self.get_audio_preset().await,
             speed: self.get_speed(),
@@ -1239,7 +1693,7 @@ impl PlayerOrchestrator {
     /// Apaga el orquestador y mpv.
     pub async fn shutdown(&self) {
         self.begin_intent(None);
-        self.controller.mpv.shutdown().await;
+        tokio::join!(self.save_session(true), self.controller.mpv.shutdown());
     }
 }
 
@@ -1248,6 +1702,7 @@ pub struct PlayerOrchestratorBuilder {
     mpv_socket_path: std::path::PathBuf,
     lyrics: Option<Arc<crate::services::lyrics::LyricsService>>,
     lenient_start: bool,
+    session_file: Option<PathBuf>,
 }
 
 impl PlayerOrchestratorBuilder {
@@ -1256,6 +1711,7 @@ impl PlayerOrchestratorBuilder {
             mpv_socket_path: socket_path,
             lyrics: None,
             lenient_start: false,
+            session_file: None,
         }
     }
 
@@ -1268,6 +1724,11 @@ impl PlayerOrchestratorBuilder {
 
     pub fn with_lyrics(mut self, lyrics: Arc<crate::services::lyrics::LyricsService>) -> Self {
         self.lyrics = Some(lyrics);
+        self
+    }
+
+    pub fn with_session_file(mut self, path: PathBuf) -> Self {
+        self.session_file = Some(path);
         self
     }
 
@@ -1286,16 +1747,18 @@ impl PlayerOrchestratorBuilder {
         let mpv_events = mpv.subscribe_events();
         let mpv_status = mpv.subscribe_status();
 
-        let orchestrator = Arc::new(PlayerOrchestrator::new(
-            controller,
-            resolver,
-            mpv_events,
-            mpv_status,
-            self.lyrics,
-        ));
+        let mut orchestrator =
+            PlayerOrchestrator::new(controller, resolver, mpv_events, mpv_status, self.lyrics);
+        if let Some(path) = self.session_file {
+            orchestrator = orchestrator.with_restored_session(path).await;
+        }
+        let orchestrator = Arc::new(orchestrator);
 
         orchestrator.clone().spawn_event_loop();
         orchestrator.clone().spawn_progress_ticker();
+        if orchestrator.session.is_some() {
+            tokio::spawn(orchestrator.clone().run_session_saves());
+        }
 
         Ok(orchestrator)
     }
@@ -1512,6 +1975,341 @@ mod tests {
             duration_seconds: 10,
             thumbnail_url: String::new(),
         }
+    }
+
+    fn youtube(id: &str) -> SearchResult {
+        SearchResult {
+            id: id.into(),
+            ..track(id)
+        }
+    }
+
+    fn radio_fixture(
+        results: Vec<SearchResult>,
+        gated: bool,
+        failure: bool,
+    ) -> (Arc<PlayerOrchestrator>, Arc<RadioFixture>) {
+        let mut player = fixture();
+        let fixture = Arc::new(RadioFixture {
+            results,
+            failure,
+            gate: gated.then(|| ResolutionGate {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+            }),
+            calls: AtomicU32::new(0),
+            completed: tokio::sync::Notify::new(),
+        });
+        Arc::get_mut(&mut player).unwrap().resolver.radio_fixture = Some(fixture.clone());
+        (player, fixture)
+    }
+
+    async fn eof(player: &Arc<PlayerOrchestrator>) {
+        player.handle_end_file("eof".into(), None, None, None).await;
+    }
+
+    async fn radio_completed(fixture: &RadioFixture) {
+        tokio::time::timeout(Duration::from_secs(2), fixture.completed.notified())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn radio_refills_empty_queue_on_eof_and_starts_first_track() {
+        let recommendations: Vec<_> = (0..12).map(|n| youtube(&format!("video{n:06}"))).collect();
+        let (player, fake) = radio_fixture(recommendations.clone(), false, false);
+        player.set_radio(true).await;
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+        player.clear_queue().await;
+
+        eof(&player).await;
+        radio_completed(&fake).await;
+        let queue = player.get_queue().await;
+        assert_eq!(queue.len(), 10);
+        assert_eq!(queue[0].track, recommendations[0]);
+        assert_eq!(
+            player.get_state().await.current,
+            Some(recommendations[0].clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn radio_does_not_refill_while_looping_with_a_successor_when_disabled_or_for_local_files()
+    {
+        for (enabled, looping, has_next, local) in [
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, false, false, false),
+            (true, false, false, true),
+        ] {
+            let (player, fake) = radio_fixture(vec![youtube("nextTrack01")], false, false);
+            player.set_radio(enabled).await;
+            player.set_loop(looping).await.unwrap();
+            let seed = if local {
+                track("local")
+            } else {
+                youtube("dQw4w9WgXcQ")
+            };
+            player.play(seed).await.unwrap();
+            player.clear_queue().await;
+            let manual = track("manual successor");
+            if has_next {
+                player.add_to_queue(manual.clone()).await;
+            }
+            eof(&player).await;
+            assert!(player.radio_request.lock().await.is_none());
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(player.get_state().await.current, has_next.then_some(manual));
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_user_play_discards_stale_radio_result() {
+        let (player, fake) = radio_fixture(vec![youtube("nextTrack01")], true, false);
+        let gate = fake.gate.as_ref().unwrap();
+        player.set_radio(true).await;
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+        player.clear_queue().await;
+        eof(&player).await;
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+
+        player.play(track("user selection")).await.unwrap();
+        gate.release.add_permits(1);
+        radio_completed(&fake).await;
+        assert_eq!(
+            player.get_state().await.current,
+            Some(track("user selection"))
+        );
+        assert_eq!(player.get_queue().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn radio_prefills_without_interrupting_playback_and_shares_fetch_with_eof() {
+        for ends_during_fetch in [false, true] {
+            let seed = youtube("dQw4w9WgXcQ");
+            let next = youtube("nextTrack01");
+            let (player, fake) = radio_fixture(vec![next.clone()], true, false);
+            let gate = fake.gate.as_ref().unwrap();
+            player.play(seed.clone()).await.unwrap();
+            player.clear_queue().await;
+            let mut events = player.subscribe_events();
+            player.set_radio(true).await;
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                OrchestratorEvent::RadioChanged(true)
+            ));
+            tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+                .await
+                .unwrap();
+            if ends_during_fetch {
+                eof(&player).await;
+            }
+            gate.release.add_permits(1);
+            radio_completed(&fake).await;
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(player.get_queue().await[0].track, next);
+            let current = if ends_during_fetch { next } else { seed };
+            assert_eq!(player.get_state().await.current, Some(current));
+        }
+    }
+
+    #[tokio::test]
+    async fn radio_skips_recent_and_duplicate_ids_and_evicts_old_history() {
+        let old = youtube("video000000");
+        let recent = youtube("video000050");
+        let fresh = youtube("nextTrack01");
+        let (player, fake) = radio_fixture(
+            vec![recent, old.clone(), fresh.clone(), fresh.clone()],
+            false,
+            false,
+        );
+        player.set_radio(true).await;
+        for n in 0..=50 {
+            player.play(youtube(&format!("video{n:06}"))).await.unwrap();
+        }
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+        eof(&player).await;
+        radio_completed(&fake).await;
+        let queue = player.get_queue().await;
+        let refilled: Vec<_> = queue[52..].iter().map(|item| &item.track).collect();
+        assert_eq!(refilled, vec![&old, &fresh]);
+        assert_eq!(player.recent_video_ids.lock().await.len(), RADIO_HISTORY);
+    }
+
+    #[tokio::test]
+    async fn radio_failure_emits_playback_error_and_leaves_player_stopped() {
+        let (player, fake) = radio_fixture(vec![], false, true);
+        player.set_radio(true).await;
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+        let mut events = player.subscribe_events();
+        eof(&player).await;
+        radio_completed(&fake).await;
+        assert!(player.get_state().await.current.is_none());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, OrchestratorEvent::PlaybackError(message) if message == "No se pudo continuar la radio."
+        )));
+    }
+
+    #[tokio::test]
+    async fn restored_session_stays_idle_and_shutdown_saves_position() {
+        let dir = crate::services::session::tests::temp_dir();
+        let path = dir.join("session.json");
+        let saved = youtube("dQw4w9WgXcQ");
+        let snapshot = SessionSnapshot::new(
+            vec![saved.clone(), saved.clone()],
+            37.0,
+            Some(LastSession {
+                track: saved.clone(),
+                position_seconds: 15.0,
+            }),
+            true,
+        );
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let (fixture, _) = radio_fixture(vec![], false, false);
+        let player = Arc::new(
+            Arc::try_unwrap(fixture)
+                .ok()
+                .unwrap()
+                .with_restored_session(path.clone())
+                .await,
+        );
+        let state = player.get_state().await;
+        assert_eq!(state.status, PlaybackStatus::Stopped);
+        assert!((state.volume - 37.0).abs() < f64::EPSILON);
+        assert!(state.radio_enabled);
+        let queue = player.get_queue().await;
+        assert_eq!(queue.len(), 2);
+        assert_ne!(queue[0].id, queue[1].id);
+        assert_eq!(player.get_last_session().await.unwrap().track, saved);
+
+        player.resume_session().await.unwrap();
+        let load_id = player.load_id.load(Ordering::SeqCst);
+        player
+            .handle_mpv_event(MpvEvent::PositionChanged {
+                position_seconds: 27.5,
+                load_id: Some(load_id),
+            })
+            .await;
+        player.stop().await.unwrap();
+        player.shutdown().await;
+        let restored = SessionSnapshot::load(&path).unwrap();
+        assert_eq!(restored.last_track, Some(saved));
+        assert!((restored.last_position_seconds - 27.5).abs() < f64::EPSILON);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_local_file_has_no_last_session() {
+        let dir = crate::services::session::tests::temp_dir();
+        let path = dir.join("session.json");
+        let missing = dir.join("missing.wav");
+        let mut player = Arc::try_unwrap(fixture())
+            .ok()
+            .unwrap()
+            .with_restored_session(path)
+            .await;
+        for id in [
+            missing.to_string_lossy().into_owned(),
+            format!("local:{}", missing.display()),
+            format!("file://{}", missing.display()),
+        ] {
+            *player.session.as_mut().unwrap().last.get_mut() = Some(LastSession {
+                track: SearchResult {
+                    id,
+                    ..track("missing")
+                },
+                position_seconds: 20.0,
+            });
+            assert!(player.get_last_session().await.is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_seeks_only_after_matching_file_and_duration() {
+        let dir = crate::services::session::tests::temp_dir();
+        let path = dir.join("session.json");
+        let media = dir.join("present.wav");
+        std::fs::write(&media, []).unwrap();
+        let snapshot = SessionSnapshot::new(
+            vec![],
+            100.0,
+            Some(LastSession {
+                track: SearchResult {
+                    id: format!("local:{}", media.display()),
+                    ..track("resume")
+                },
+                position_seconds: 20.0,
+            }),
+            false,
+        );
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        for superseded in [false, true] {
+            let (mpv, mut commands) = MpvPlayer::controlled_fake();
+            let player = Arc::new(
+                Arc::try_unwrap(fixture_with_mpv(mpv))
+                    .ok()
+                    .unwrap()
+                    .with_restored_session(path.clone())
+                    .await,
+            );
+            let acknowledge_load = async {
+                for prefix in [
+                    "load:",
+                    "resume",
+                    "volume",
+                    "loop-file",
+                    "af",
+                    "force-media-title",
+                ] {
+                    let (command, reply) = commands.recv().await.unwrap();
+                    assert!(command.starts_with(prefix), "unexpected command {command}");
+                    reply.send(Ok(())).unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(player.resume_session(), acknowledge_load);
+            result.unwrap();
+            let load_id = player.load_id.load(Ordering::SeqCst);
+            player
+                .handle_mpv_event(MpvEvent::DurationChanged {
+                    duration_seconds: 90.0,
+                    load_id: Some(load_id - 1),
+                })
+                .await;
+            player
+                .handle_mpv_event(MpvEvent::FileLoaded { load_id })
+                .await;
+            assert!(commands.try_recv().is_err());
+            if superseded {
+                let acknowledge_stop = async {
+                    let (command, reply) = commands.recv().await.unwrap();
+                    assert_eq!(command, "stop");
+                    reply.send(Ok(())).unwrap();
+                };
+                let (result, ()) = tokio::join!(player.stop(), acknowledge_stop);
+                result.unwrap();
+            }
+            let duration = player.handle_mpv_event(MpvEvent::DurationChanged {
+                duration_seconds: 90.0,
+                load_id: Some(load_id),
+            });
+            if superseded {
+                duration.await;
+                assert!(commands.try_recv().is_err());
+            } else {
+                let acknowledge_seek = async {
+                    let (command, reply) = commands.recv().await.unwrap();
+                    assert_eq!(command, "time-pos");
+                    reply.send(Ok(())).unwrap();
+                };
+                tokio::join!(duration, acknowledge_seek);
+                assert!((load_f64(&player.last_position) - 20.0).abs() < f64::EPSILON);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
