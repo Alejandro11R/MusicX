@@ -79,13 +79,12 @@ mod windows {
             assign(&job, &child).unwrap();
             assert!(child.try_wait().unwrap().is_none());
             drop(job);
-            assert!(
-                !tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .success()
-            );
+            // stdin sigue abierto, así que `set /p` solo puede terminar porque el
+            // job lo mató al cerrarse. (El código de salida de un proceso
+            // terminado por KILL_ON_JOB_CLOSE es 0, así que no se comprueba.)
+            let exited =
+                tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+            assert!(exited.is_ok(), "helper survived closing its job");
             drop(stdin);
         }
     }
