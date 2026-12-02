@@ -31,6 +31,8 @@ pub struct PlayerState {
     pub duration_seconds: f64,
     pub volume: f64,
     pub looping: bool,
+    #[serde(default)]
+    pub radio_enabled: bool,
     /// Si el socket con mpv está conectado. El frontend muestra un aviso de
     /// reconexión cuando pasa a `false`.
     #[serde(default = "default_connected")]
@@ -73,6 +75,7 @@ mod tests {
             duration_seconds: 187.0,
             volume: 60.0,
             looping: true,
+            radio_enabled: true,
             connected: true,
             audio_preset: AudioPreset::Lofi,
             speed: 1.15,
@@ -93,6 +96,7 @@ mod tests {
             duration_seconds: 0.0,
             volume: 100.0,
             looping: false,
+            radio_enabled: false,
             connected: true,
             audio_preset: AudioPreset::Normal,
             speed: 1.0,
@@ -114,6 +118,7 @@ mod tests {
         assert_eq!(state.duration_seconds, 0.0);
         assert_eq!(state.volume, 0.0);
         assert!(!state.looping);
+        assert!(!state.radio_enabled);
         assert!(!state.connected);
         assert_eq!(state.audio_preset, AudioPreset::Normal);
     }
@@ -130,6 +135,7 @@ mod tests {
         }"#;
         let state: PlayerState = serde_json::from_str(json).expect("deserialize legacy state");
         assert!(state.connected);
+        assert!(!state.radio_enabled);
         assert_eq!(state.audio_preset, AudioPreset::Normal);
         assert!((state.speed - 1.0).abs() < f64::EPSILON);
     }

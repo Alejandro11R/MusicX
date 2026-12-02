@@ -47,12 +47,17 @@ pub fn run() {
             // Bloqueante a propósito: si el frontend llama un comando antes de
             // que el estado esté gestionado, Tauri falla con "state not
             // managed". Conectar mpv tarda ~100-300 ms.
-            let orchestrator = tauri::async_runtime::block_on(
-                PlayerOrchestratorBuilder::new(socket_path.clone())
-                    .with_lyrics(lyrics.clone())
-                    .lenient_start()
-                    .build(),
-            )?;
+            let builder = PlayerOrchestratorBuilder::new(socket_path.clone())
+                .with_lyrics(lyrics.clone())
+                .lenient_start();
+            let builder = match app.path().app_data_dir() {
+                Ok(dir) => builder.with_session_file(dir.join("session.json")),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not locate app data directory for session");
+                    builder
+                }
+            };
+            let orchestrator = tauri::async_runtime::block_on(builder.build())?;
             app.manage(orchestrator.clone());
             tracing::info!("PlayerOrchestrator initialized");
 
@@ -212,10 +217,13 @@ pub fn run() {
             commands::playback::play,
             commands::playback::pause,
             commands::playback::resume,
+            commands::playback::get_last_session,
+            commands::playback::resume_session,
             commands::playback::stop,
             commands::playback::set_volume,
             commands::playback::seek,
             commands::playback::set_loop,
+            commands::playback::set_radio,
             commands::playback::next,
             commands::playback::previous,
             commands::playback::get_queue,
