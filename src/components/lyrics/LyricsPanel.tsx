@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
+import { Dialog } from "radix-ui";
 import {
   X,
   RefreshCw,
@@ -170,10 +171,10 @@ export function LyricsPanel({
             />
           )}
           <div className="lyrics-track-meta">
-            <h2 className="lyrics-track-title">
+            <h2 className="lyrics-track-title" title={currentTrack?.title || "Reproduciendo..."}>
               {currentTrack?.title || "Reproduciendo..."}
             </h2>
-            <p className="lyrics-track-artist">
+            <p className="lyrics-track-artist" title={currentTrack?.artist || "Artista desconocido"}>
               {currentTrack?.artist || "Artista desconocido"}
             </p>
           </div>
@@ -263,7 +264,7 @@ export function LyricsPanel({
             <Loader2 className="w-10 h-10 animate-spin text-indigo-400" />
             <p className="lyrics-empty-title">Buscando letra...</p>
             <p className="lyrics-empty-desc">
-              Consultando sidecars locales y catálogo en tiempo real
+              Buscando letras guardadas y en línea…
             </p>
           </div>
         ) : isInstrumental ? (
@@ -375,17 +376,42 @@ export function LyricsPanel({
       )}
 
       {/* Manual Search Modal */}
-      {showSearchModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/70 backdrop-blur-md">
-          <div className="w-full max-w-[380px] bg-[#14141e] border border-white/10 rounded-2xl p-4 shadow-2xl flex flex-col max-h-[82vh]">
+      <Dialog.Root
+        open={showSearchModal}
+        onOpenChange={(open) => {
+          if (!open) closeSearch();
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md" />
+          <Dialog.Content
+            aria-label="Buscar letra alternativa"
+            aria-describedby={undefined}
+            onEscapeKeyDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              closeSearch();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
+                closeSearch();
+              }
+            }}
+            className="fixed left-1/2 top-1/2 z-50 w-[calc(100vw-1.5rem)] max-w-[380px] -translate-x-1/2 -translate-y-1/2 bg-[#14141e] border border-white/15 rounded-2xl p-4 shadow-2xl flex flex-col max-h-[82vh] text-white outline-none"
+          >
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
-              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Dialog.Title className="text-sm font-semibold text-white flex items-center gap-2">
                 <Search className="size-4 text-indigo-400" />
                 Buscar letra alternativa
-              </h3>
+              </Dialog.Title>
               <button
+                type="button"
                 onClick={closeSearch}
-                className="p-1 rounded-full text-white/60 hover:text-white hover:bg-white/10 transition"
+                aria-label="Cerrar búsqueda de letras"
+                className="p-1.5 rounded-full text-white/70 hover:text-white hover:bg-white/10 transition"
               >
                 <X className="size-4" />
               </button>
@@ -397,7 +423,7 @@ export function LyricsPanel({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Título o Artista..."
-                className="flex-1 bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-white/40 focus:outline-none focus:border-indigo-500 transition"
+                className="flex-1 bg-white/5 border border-white/15 rounded-lg px-3 py-2 text-xs text-white placeholder-white/60 focus:outline-none focus:border-indigo-400 transition"
                 autoFocus
               />
               <button
@@ -417,44 +443,46 @@ export function LyricsPanel({
             <div className="mt-4 flex-1 overflow-y-auto space-y-2 pr-1">
               {candidates.length > 0 ? (
                 candidates.map((cand) => (
-                  <div
+                  <button
                     key={cand.id}
+                    type="button"
                     onClick={() => handleSelectCandidate(cand)}
-                    className="p-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-indigo-500/50 cursor-pointer transition flex items-center justify-between"
+                    title={cand.title}
+                    className="w-full p-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 hover:border-indigo-500/50 cursor-pointer transition flex items-center justify-between gap-2 text-left"
                   >
-                    <div>
-                      <div className="font-medium text-white text-sm">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-white text-sm truncate">
                         {cand.title}
                       </div>
-                      <div className="text-xs text-white/60">
+                      <div className="text-xs text-white/70 truncate">
                         {cand.artist} {cand.album ? `• ${cand.album}` : ""}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-mono text-white/40">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-mono text-white/60">
                         {formatLyricTime(cand.duration_seconds)}
                       </span>
                       {cand.has_synced && (
-                        <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                        <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                           Sincronizada
                         </span>
                       )}
                     </div>
-                  </div>
+                  </button>
                 ))
               ) : isSearching ? (
-                <div className="py-12 text-center text-white/50 text-sm">
+                <div className="py-12 text-center text-white/70 text-sm">
                   Buscando coincidencias...
                 </div>
               ) : (
-                <div className="py-12 text-center text-white/40 text-sm">
+                <div className="py-12 text-center text-white/60 text-sm">
                   Introduce el nombre de la canción o artista para buscar en el catálogo
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

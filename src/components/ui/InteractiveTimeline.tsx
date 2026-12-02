@@ -45,7 +45,7 @@ export const InteractiveTimeline = memo(function InteractiveTimeline({
   return (
     <div className={cn("flex items-center gap-2", className)}>
       {showLabels && (
-        <span className="w-8 shrink-0 text-right text-[10px] font-mono tabular-nums text-white/50">
+        <span className="w-9 shrink-0 text-right text-[11px] font-mono tabular-nums text-white/70">
           {formatDuration(position)}
         </span>
       )}
@@ -59,7 +59,7 @@ export const InteractiveTimeline = memo(function InteractiveTimeline({
         {/* Tooltip flotante con timestamp predictivo */}
         {hoverTime !== null && (
           <div
-            className="pointer-events-none absolute -top-5 -translate-x-1/2 z-30 px-2 py-0.5 rounded-full bg-neutral-900/95 border border-white/20 text-[10px] font-mono font-medium text-teal-300 shadow-xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-100 flex items-center gap-1"
+            className="pointer-events-none absolute -top-5 -translate-x-1/2 z-30 px-2 py-0.5 rounded-full bg-neutral-900/95 border border-white/20 text-[11px] font-mono font-medium text-teal-300 shadow-xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-100 flex items-center gap-1"
             style={{ left: `${hoverX}px` }}
           >
             <span>{formatDuration(hoverTime)}</span>
@@ -80,7 +80,7 @@ export const InteractiveTimeline = memo(function InteractiveTimeline({
       </div>
 
       {showLabels && (
-        <span className="w-8 shrink-0 text-[10px] font-mono tabular-nums text-white/50">
+        <span className="w-9 shrink-0 text-[11px] font-mono tabular-nums text-white/70">
           {formatDuration(duration)}
         </span>
       )}

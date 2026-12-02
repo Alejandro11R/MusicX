@@ -146,9 +146,15 @@ The secondary features originally deferred have now been implemented with Liquid
   - `Q`: Toggle Queue panel drawer.
   - `M`: Toggle Mute.
   - `L`: Toggle Loop mode.
-  - `Escape`: Close queue panel or dismiss search results.
+  - `Y`: Toggle sidebar Lyrics panel.
+  - `I`: Toggle Immersive Player.
+  - `Shift+F`: Toggle Focus Studio.
+  - `F`: Start / Pause Focus timer.
+  - `/`: Focus the search bar.
+  - `Ctrl+K` / `Cmd+K`: Open / close Command Palette.
+  - `Ctrl+Q` / `Cmd+Q`: Quit Cadence.
+  - `Escape`: Close active modal/panel or dismiss search results.
   - `Left / Right Arrow`: Seek backward / forward (5 seconds).
-  - `Up / Down Arrow`: Adjust volume (5% increments).
 - **Direct YouTube URL Recognition:**
   - An inline badge signals immediately when a valid YouTube video URL or ID is pasted into the search bar.
 - **Focus Engine Widget (`FocusWidget`):**
@@ -240,7 +246,7 @@ window is hidden or low-power, disabled with `prefers-reduced-motion`.
 - `Shift+F` opens/closes Focus Studio.
 - `F` starts/pauses the timer from anywhere.
 - `Esc` leaves Focus Studio; the timer keeps running.
-- `/` or `Ctrl/Cmd+K` returns to the library and focuses search.
+- `/` returns to the library and focuses search; `Ctrl/Cmd+K` opens the Command Palette.
 - `Space`, `N`, `P` keep controlling music while the timer runs.
 
 ---
@@ -295,6 +301,6 @@ A full-screen cinematic player inspired by Apple Music's lyrics experience, desi
 
 6. **Keyboard Shortcuts:**
    - `I` — Toggle Immersive Player.
-   - `L` — Toggle sidebar Lyrics panel.
+   - `Y` — Toggle sidebar Lyrics panel.
    - `Esc` — Close Immersive mode or modals.
    - `Space`, `N`, `P` — Global media control.

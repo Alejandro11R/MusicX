@@ -6,6 +6,7 @@ import React, {
   useMemo,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { Dialog } from "radix-ui";
 import {
   ChevronDown,
   Clock,
@@ -16,7 +17,6 @@ import {
   Maximize2,
   Mic2,
   Minus,
-  Music2,
   Pause,
   Play,
   Plus,
@@ -44,7 +44,6 @@ import {
 import { LyricsPanel } from "@/components/lyrics/LyricsPanel";
 import { ImmersivePlayer } from "@/components/player/ImmersivePlayer";
 import { CommandPalette } from "@/components/ui/CommandPalette";
-import { CadenceIsland } from "@/components/player/CadenceIsland";
 import { ToastNotification, type ToastMessage } from "@/components/ui/ToastNotification";
 import { InteractiveTimeline } from "@/components/ui/InteractiveTimeline";
 import { cn } from "@/lib/utils";
@@ -104,6 +103,11 @@ import {
   type LyricsEvent,
 } from "./lib/tauri";
 import { isBrowserAccelerator } from "./lib/keyboard";
+import {
+  STARTER_CHIPS,
+  shouldShowTrayHint,
+  markTrayHintSeen,
+} from "./lib/ux";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const POLL_INTERVAL_MS = 5000; // Fallback polling every 5s
@@ -182,13 +186,19 @@ const AlbumHero = React.memo(function AlbumHero({
       </div>
 
       <div className="relative z-10 flex min-w-0 flex-1 flex-col gap-1 text-center sm:text-left">
-        <span className="text-[10px] uppercase tracking-wider font-semibold text-teal-400">
+        <span className="text-[11px] uppercase tracking-wider font-semibold text-teal-400">
           En reproducción
         </span>
-        <h2 className="text-base sm:text-lg font-bold text-white leading-tight truncate">
+        <h2
+          className="text-base sm:text-lg font-bold text-white leading-tight truncate"
+          title={currentTrack.title}
+        >
           {currentTrack.title}
         </h2>
-        <p className="text-xs text-white/60 truncate">
+        <p
+          className="text-xs text-white/70 truncate"
+          title={currentTrack.artist || "Cadence Music"}
+        >
           {currentTrack.artist || "Cadence Music"}
         </p>
 
@@ -331,6 +341,7 @@ const SearchResultItem = React.memo(function SearchResultItem({
         </div>
         <div className="flex min-w-0 flex-1 flex-col justify-center">
           <span
+            title={track.title}
             className={cn(
               "truncate text-xs font-medium leading-tight",
               isPlaying ? "text-teal-300" : "text-white/90",
@@ -339,13 +350,16 @@ const SearchResultItem = React.memo(function SearchResultItem({
             {track.title}
           </span>
           {track.artist && (
-            <span className="truncate text-[11px] text-white/50">
+            <span
+              className="truncate text-[11px] text-white/70"
+              title={track.artist}
+            >
               {track.artist}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <span className="text-[11px] tabular-nums text-white/40">
+          <span className="text-[11px] tabular-nums text-white/60">
             {formatDuration(track.duration_seconds)}
           </span>
         </div>
@@ -421,6 +435,7 @@ const RecentTrackItem = React.memo(function RecentTrackItem({
         </div>
         <div className="flex min-w-0 flex-1 flex-col justify-center">
           <span
+            title={track.title}
             className={cn(
               "truncate text-xs font-medium leading-tight",
               isPlaying ? "text-teal-300" : "text-white/90",
@@ -429,13 +444,16 @@ const RecentTrackItem = React.memo(function RecentTrackItem({
             {track.title}
           </span>
           {track.artist && (
-            <span className="truncate text-[11px] text-white/50">
+            <span
+              className="truncate text-[11px] text-white/70"
+              title={track.artist}
+            >
               {track.artist}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <span className="text-[11px] tabular-nums text-white/40">
+          <span className="text-[11px] tabular-nums text-white/60">
             {formatDuration(track.duration_seconds)}
           </span>
         </div>
@@ -484,7 +502,7 @@ const QueuePanel = React.memo(function QueuePanel({
             <button
               type="button"
               onClick={onClearQueue}
-              className="text-[10px] text-white/50 hover:text-rose-300 transition-colors"
+              className="text-[11px] text-white/70 hover:text-rose-300 transition-colors"
             >
               Limpiar
             </button>
@@ -492,7 +510,7 @@ const QueuePanel = React.memo(function QueuePanel({
           <button
             type="button"
             onClick={onClose}
-            className="text-[10px] text-white/50 hover:text-white transition-colors"
+            className="text-[11px] text-white/70 hover:text-white transition-colors"
           >
             Cerrar
           </button>
@@ -501,11 +519,11 @@ const QueuePanel = React.memo(function QueuePanel({
 
       {queue.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center p-6 select-none">
-          <div className="size-10 rounded-xl liquid-pill flex items-center justify-center text-white/40 shadow-sm">
+          <div className="size-10 rounded-xl liquid-pill flex items-center justify-center text-white/60 shadow-sm">
             <ListMusic className="size-5" />
           </div>
-          <p className="text-xs text-white/60">La cola está vacía</p>
-          <p className="text-[11px] text-white/40">Usa el botón + en cualquier canción para encolarla</p>
+          <p className="text-xs text-white/75">La cola está vacía</p>
+          <p className="text-[11px] text-white/60">Usa el botón + en cualquier canción para encolarla</p>
         </div>
       ) : (
         <ScrollArea className="min-h-0 flex-1 pr-1">
@@ -544,6 +562,7 @@ const QueuePanel = React.memo(function QueuePanel({
                       </div>
                       <div className="flex min-w-0 flex-1 flex-col justify-center">
                         <span
+                          title={item.track.title}
                           className={cn(
                             "truncate text-xs font-medium leading-tight",
                             isCurrent ? "text-teal-300" : "text-white/90",
@@ -552,19 +571,22 @@ const QueuePanel = React.memo(function QueuePanel({
                           {item.track.title}
                         </span>
                         {item.track.artist && (
-                          <span className="truncate text-[11px] text-white/50">
+                          <span
+                            className="truncate text-[11px] text-white/70"
+                            title={item.track.artist}
+                          >
                             {item.track.artist}
                           </span>
                         )}
                       </div>
-                      <span className="shrink-0 text-[11px] tabular-nums text-white/40">
+                      <span className="shrink-0 text-[11px] tabular-nums text-white/60">
                         {formatDuration(item.track.duration_seconds)}
                       </span>
                     </button>
                     <button
                       type="button"
                       onClick={(e) => onRemoveItem(item.id, e)}
-                      className="size-6 shrink-0 rounded-lg flex items-center justify-center text-white/30 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+                      className="size-6 shrink-0 rounded-lg flex items-center justify-center text-white/60 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
                       title="Quitar de la cola"
                     >
                       <X className="size-3.5" />
@@ -617,6 +639,7 @@ interface NowPlayingProps {
   onVolumeCommit: (level: number) => void;
   onToggleMute: () => void;
   volume: number;
+  liveLyric?: string | null;
   onOpenImmersive?: () => void;
 }
 
@@ -642,6 +665,7 @@ const NowPlaying = React.memo(function NowPlaying({
   onVolumeCommit,
   onToggleMute,
   volume,
+  liveLyric,
   onSelectPreset,
   onCycleSpeed,
   onOpenImmersive,
@@ -743,6 +767,14 @@ const NowPlaying = React.memo(function NowPlaying({
                     {current.artist}
                   </p>
                 )}
+                {liveLyric && !isLyricsOpen && (
+                  <p
+                    className="truncate pl-3 text-[11px] leading-tight text-teal-200/80"
+                    title={liveLyric}
+                  >
+                    {liveLyric}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -826,7 +858,7 @@ const NowPlaying = React.memo(function NowPlaying({
               >
                 <ListMusic className="size-3" />
                 {queueCount > 0 && (
-                  <span className="absolute -top-1 -right-1 flex size-3 items-center justify-center rounded-full bg-teal-400 text-[8px] font-bold text-black shadow-xs">
+                  <span className="absolute -top-1 -right-1 flex size-3.5 items-center justify-center rounded-full bg-teal-400 text-[10px] font-bold text-black shadow-xs">
                     {queueCount > 9 ? "9+" : queueCount}
                   </span>
                 )}
@@ -883,14 +915,14 @@ const NowPlaying = React.memo(function NowPlaying({
                 <button
                   type="button"
                   onClick={onToggleMute}
-                  className="text-white/60 hover:text-white transition-colors p-0.5 cursor-pointer"
+                  className="text-white/70 hover:text-white transition-colors p-0.5 cursor-pointer"
                   aria-label={volume === 0 ? "Activar sonido (M)" : "Silenciar (M)"}
                   title={volume === 0 ? "Activar sonido (M)" : "Silenciar (M)"}
                 >
                   {volume === 0 ? (
                     <VolumeX className="size-3.5 shrink-0 text-rose-300" />
                   ) : (
-                    <Volume2 className="size-3.5 shrink-0 text-white/60" />
+                    <Volume2 className="size-3.5 shrink-0 text-white/70" />
                   )}
                 </button>
                 <div className="w-16 md:w-20">
@@ -923,7 +955,7 @@ const NowPlaying = React.memo(function NowPlaying({
 
       {/* Audio FX Presets & Velocidad colapsable */}
       {showAudioFx && (
-        <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-white/10 text-[10px] animate-in fade-in duration-200">
+        <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-white/10 text-[11px] animate-in fade-in duration-200">
           <div className="flex items-center gap-1 overflow-x-auto py-0.5 no-scrollbar">
             {AUDIO_PRESETS.map((p) => {
               const active = (playerState?.audio_preset ?? "normal") === p.id;
@@ -936,7 +968,7 @@ const NowPlaying = React.memo(function NowPlaying({
                     "flex items-center gap-1 px-2 py-0.5 rounded-lg transition-all duration-200 border whitespace-nowrap",
                     active
                       ? "bg-teal-400/25 border-teal-300/50 text-teal-200 font-medium shadow-[0_0_8px_rgba(45,212,191,0.25)]"
-                      : "bg-white/[0.03] border-white/5 text-white/60 hover:text-white hover:bg-white/[0.08]"
+                      : "bg-white/[0.03] border-white/10 text-white/70 hover:text-white hover:bg-white/[0.08]"
                   )}
                   title={`Preset ${p.label}`}
                 >
@@ -953,10 +985,10 @@ const NowPlaying = React.memo(function NowPlaying({
                 type="button"
                 onClick={onCycleSpeed}
                 className={cn(
-                  "px-2 py-0.5 rounded-lg border text-[10px] font-mono transition-all",
+                  "px-2 py-0.5 rounded-lg border text-[11px] font-mono transition-all",
                   (playerState?.speed ?? 1.0) !== 1.0
                     ? "bg-purple-500/20 border-purple-400/40 text-purple-200 shadow-[0_0_8px_rgba(168,85,247,0.25)]"
-                    : "bg-white/[0.03] border-white/5 text-white/60 hover:text-white"
+                    : "bg-white/[0.03] border-white/10 text-white/70 hover:text-white"
                 )}
                 title="Cambiar velocidad de reproducción"
               >
@@ -1076,15 +1108,21 @@ const NowPlayingMiniDock = React.memo(function NowPlayingMiniDock({
                 animation: isPlaying ? "pulse 2s infinite" : undefined,
               }}
             />
-            <p className="truncate text-xs font-semibold text-white/95">
+            <p
+              className="truncate text-xs font-semibold text-white/95"
+              title={current?.title || undefined}
+            >
               {current?.title || (isTrackLoading ? "Cargando pista..." : "Sin reproducción")}
             </p>
           </div>
           <div className="flex items-center gap-2 pl-3">
-            <p className="truncate text-[10px] text-white/50">
+            <p
+              className="truncate text-[11px] text-white/70"
+              title={current?.artist || "Cadence"}
+            >
               {current?.artist || "Cadence"}
             </p>
-            <span className="text-[9px] tabular-nums text-white/40 shrink-0">
+            <span className="text-[11px] tabular-nums text-white/60 shrink-0">
               {formatDuration(position)} / {formatDuration(duration)}
             </span>
           </div>
@@ -1184,12 +1222,15 @@ function App() {
   );
   const [isMaximized, setIsMaximized] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
-  const [isIslandOpen, setIsIslandOpen] = useState(false);
+  const [isTrayHintOpen, setIsTrayHintOpen] = useState(false);
+  const [retrySearchQuery, setRetrySearchQuery] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const playerStateRef = useRef<PlayerState | null>(null);
   const prevVolumeRef = useRef<number>(100);
+  const prevSearchingRef = useRef(false);
+  const lastSearchedQueryRef = useRef("");
   const searchOwner = useRef(new SearchOwnership(setIsSearching));
   const focusOwner = useRef(new FocusOwnership(setFocusState));
   const unlistenRef = useRef<(() => void) | null>(null);
@@ -1210,6 +1251,24 @@ function App() {
     }, 4500);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  // Rastrea la última búsqueda fallida para habilitar el botón "Reintentar"
+  useEffect(() => {
+    if (isSearching) {
+      const trimmed = query.trim();
+      if (trimmed) lastSearchedQueryRef.current = trimmed;
+      setRetrySearchQuery(null);
+    } else if (prevSearchingRef.current) {
+      if (error && lastSearchedQueryRef.current) {
+        setRetrySearchQuery(lastSearchedQueryRef.current);
+      }
+    }
+    prevSearchingRef.current = isSearching;
+  }, [isSearching, error, query]);
+
+  useEffect(() => {
+    if (!error) setRetrySearchQuery(null);
+  }, [error]);
 
   // Seguimiento suave del cursor para brillo especular Liquid Glass 2.0
   useEffect(() => {
@@ -1683,11 +1742,6 @@ function App() {
           setIsCommandPaletteOpen(false);
           return;
         }
-        if (isIslandOpen) {
-          e.preventDefault();
-          setIsIslandOpen(false);
-          return;
-        }
         if (isImmersiveOpen) {
           e.preventDefault();
           setIsImmersiveOpen(false);
@@ -1718,9 +1772,6 @@ function App() {
         return;
       } else if (hasModifier && !((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "q")) {
         return;
-      } else if (!isSearchFocused && e.shiftKey && (e.key === "I" || e.key === "i")) {
-        e.preventDefault();
-        setIsIslandOpen((prev) => !prev);
       } else if (!isSearchFocused && e.shiftKey && (e.key === "F" || e.key === "f")) {
         e.preventDefault();
         setIsFocusView((prev) => !prev);
@@ -1777,7 +1828,6 @@ function App() {
     isLyricsOpen,
     isImmersiveOpen,
     isCommandPaletteOpen,
-    isIslandOpen,
     handleNext,
     handlePauseFocus,
     handlePrevious,
@@ -2106,7 +2156,7 @@ function App() {
             <Headphones className="size-12 text-teal-300 animate-bounce" />
             <div className="text-center">
               <p className="text-sm font-semibold text-white">Suelta canciones aquí</p>
-              <p className="text-xs text-white/60">Reproducción instantánea (.mp3, .flac, .wav, .m4a, .opus)</p>
+              <p className="text-xs text-white/70">Reproducción instantánea (.mp3, .flac, .wav, .m4a, .opus)</p>
             </div>
           </div>
         )}
@@ -2122,7 +2172,7 @@ function App() {
                   "size-2 rounded-full transition-all duration-300",
                   isPlaying
                     ? "bg-teal-400 shadow-[0_0_8px_#2dd4bf] animate-pulse"
-                    : "bg-white/20",
+                    : "bg-white/25",
                 )}
               />
               <span className="text-xs font-semibold tracking-wider uppercase text-foreground/85">
@@ -2130,36 +2180,21 @@ function App() {
               </span>
             </div>
             {isLooping && (
-              <span className="liquid-pill px-2 py-0.5 text-[10px] font-medium text-teal-300">
+              <span className="liquid-pill px-2 py-0.5 text-[11px] font-medium text-teal-300">
                 Loop
               </span>
             )}
 
-            {/* Acceso rápido a Command Palette y Cadence Island */}
+            {/* Acceso rápido a Command Palette */}
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/5 hover:bg-white/10 active:scale-95 border border-white/10 text-[11px] font-medium text-white/70 hover:text-white transition-all cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/5 hover:bg-white/10 active:scale-95 border border-white/10 text-[11px] font-medium text-white/75 hover:text-white transition-all cursor-pointer"
               title={IS_MAC ? "Abrir comandos (⌘K)" : "Abrir comandos (Ctrl+K)"}
             >
               <Sparkles className="size-3 text-teal-300" />
               <span className="hidden sm:inline">Comandos</span>
-              <kbd className="hidden min-[460px]:inline text-[10px] font-mono opacity-70 border border-white/20 rounded px-1">{IS_MAC ? "⌘K" : "Ctrl+K"}</kbd>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsIslandOpen((prev) => !prev)}
-              className={cn(
-                "hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-all cursor-pointer active:scale-95",
-                isIslandOpen
-                  ? "bg-teal-500/20 border-teal-400/40 text-teal-200"
-                  : "bg-white/5 hover:bg-white/10 border-white/10 text-white/70 hover:text-white"
-              )}
-              title="Alternar Cadence Island (Shift+I)"
-            >
-              <Music2 className="size-3" />
-              <span>Island</span>
+              <kbd className="hidden min-[460px]:inline text-[11px] font-mono text-white/80 border border-white/20 rounded px-1">{IS_MAC ? "⌘K" : "Ctrl+K"}</kbd>
             </button>
           </div>
 
@@ -2196,7 +2231,13 @@ function App() {
               aria-label="Ocultar en la bandeja (la música sigue sonando)"
               title="Ocultar en la bandeja — la música sigue sonando. Para salir: clic derecho en el icono de la bandeja → Salir"
               className="hover:bg-rose-500/70 hover:text-white"
-              onClick={() => getCurrentWindow().hide().catch(console.error)}
+              onClick={() => {
+                if (shouldShowTrayHint(window.localStorage)) {
+                  setIsTrayHintOpen(true);
+                } else {
+                  getCurrentWindow().hide().catch(console.error);
+                }
+              }}
             >
               <X className="size-3" />
             </GlassButton>
@@ -2221,7 +2262,7 @@ function App() {
           ) : (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 rounded-[22px] border border-white/10 bg-white/[0.02] text-center">
               <Loader2 className="size-5 animate-spin text-teal-300" />
-              <p className="text-xs text-white/55">Preparando Focus Studio…</p>
+              <p className="text-xs text-white/70">Preparando Focus Studio…</p>
             </div>
           )
         ) : (
@@ -2236,7 +2277,7 @@ function App() {
                 {/* Buscador de vidrio líquido */}
                 <div className="relative flex items-center gap-2">
                   <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-white/50" />
+                    <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-white/60" />
                     <Input
                       ref={searchInputRef}
                       value={query}
@@ -2245,21 +2286,21 @@ function App() {
                         setQuery(e.currentTarget.value);
                       }}
                       onKeyDown={handleSearchKeyDown}
-                      placeholder="Buscar en YouTube, pegar enlace o arrastrar archivo local..."
+                      placeholder="Buscar canción o pegar enlace…"
                       autoComplete="off"
                       className={cn(
-                        "h-10 pl-9 rounded-xl bg-white/[0.06] backdrop-blur-md border-white/10 hover:border-white/20 focus-visible:border-teal-400/50 focus-visible:ring-2 focus-visible:ring-teal-400/20 text-xs transition-all placeholder:text-white/40",
+                        "h-10 pl-9 rounded-xl bg-white/[0.06] backdrop-blur-md border-white/10 hover:border-white/20 focus-visible:border-teal-400/50 focus-visible:ring-2 focus-visible:ring-teal-400/20 text-xs transition-all placeholder:text-white/60",
                         isYoutubeUrl || isLocalAudioPath ? "pr-24" : "pr-9",
                       )}
                     />
                     {isYoutubeUrl && (
-                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-teal-400/20 border border-teal-400/30 text-[10px] text-teal-300 pointer-events-none select-none">
+                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-teal-400/20 border border-teal-400/30 text-[11px] text-teal-300 pointer-events-none select-none">
                         <Link2 className="size-3" />
                         <span>Enlace</span>
                       </div>
                     )}
                     {isLocalAudioPath && (
-                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-400/20 border border-emerald-400/30 text-[10px] text-emerald-300 pointer-events-none select-none">
+                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-400/20 border border-emerald-400/30 text-[11px] text-emerald-300 pointer-events-none select-none">
                         <Headphones className="size-3" />
                         <span>Local</span>
                       </div>
@@ -2275,7 +2316,7 @@ function App() {
                           setSelectedIndex(null);
                           searchInputRef.current?.focus();
                         }}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-white/40 hover:text-white/90 transition-colors"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-white/60 hover:text-white transition-colors"
                         aria-label="Limpiar búsqueda"
                       >
                         <X className="size-3.5" />
@@ -2298,16 +2339,30 @@ function App() {
                 </div>
 
                 {error && (
-                  <div className="flex items-center justify-between rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-300" role="alert">
-                    <span className="flex-1">{error}</span>
-                    <button
-                      type="button"
-                      onClick={() => setError(null)}
-                      className="text-rose-300/70 hover:text-rose-200 p-0.5 ml-2 transition-colors"
-                      aria-label="Cerrar mensaje de error"
-                    >
-                      <X className="size-3" />
-                    </button>
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-200" role="alert">
+                    <span className="flex-1 min-w-0 break-words">{error}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {retrySearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuery(retrySearchQuery);
+                            runSearch(retrySearchQuery);
+                          }}
+                          className="rounded-md bg-rose-400/20 hover:bg-rose-400/30 border border-rose-300/30 px-2 py-0.5 text-[11px] font-semibold text-rose-100 transition-colors cursor-pointer"
+                        >
+                          Reintentar
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setError(null)}
+                        className="text-rose-200/80 hover:text-white p-0.5 transition-colors cursor-pointer"
+                        aria-label="Cerrar mensaje de error"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -2361,7 +2416,22 @@ function App() {
                     {/* Resultados de Búsqueda */}
                     {results.length > 0 && (
                       <div className="flex min-h-0 flex-1 flex-col gap-2">
-                        <ScrollArea className="min-h-0 flex-1 pr-1">
+                        {isSearching && (
+                          <div
+                            className="flex items-center gap-2 px-1 text-xs text-teal-300"
+                            role="status"
+                            aria-live="polite"
+                          >
+                            <Loader2 className="size-3.5 animate-spin shrink-0" />
+                            <span>Buscando nuevos resultados…</span>
+                          </div>
+                        )}
+                        <ScrollArea
+                          className={cn(
+                            "min-h-0 flex-1 pr-1 transition-opacity duration-150",
+                            isSearching && "opacity-50 pointer-events-none",
+                          )}
+                        >
                           <ol className="flex flex-col gap-1.5 pb-32">
                             {searchResults.map((track, index) => {
                               const isCurrentItemLoading = loadingTrackId === track.id;
@@ -2383,39 +2453,39 @@ function App() {
                           </ol>
                         </ScrollArea>
 
-                        <footer className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-white/60">
+                        <footer className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-white/70">
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               ↑↓
                             </kbd>
                             Navegar
                           </span>
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               Enter
                             </kbd>
                             Reproducir
                           </span>
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               Espacio
                             </kbd>
                             Play/Pausa
                           </span>
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               N / P
                             </kbd>
                             Sig/Ant
                           </span>
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               Q
                             </kbd>
                             Cola
                           </span>
                           <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
                               Esc
                             </kbd>
                             Limpiar
@@ -2444,14 +2514,14 @@ function App() {
                     {!isSearching && results.length === 0 && resultsQuery === "" && recentTracksMemo.length > 0 && (
                       <div className="flex min-h-0 flex-1 flex-col gap-2">
                         <div className="flex items-center justify-between px-1">
-                          <span className="flex items-center gap-1.5 text-xs font-medium text-white/70">
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-white/80">
                             <Clock className="size-3.5 text-teal-400" />
                             Recientes
                           </span>
                           <button
                             type="button"
                             onClick={clearRecent}
-                            className="text-[10px] text-white/50 hover:text-white/90 transition-colors cursor-pointer"
+                            className="text-[11px] text-white/70 hover:text-white transition-colors cursor-pointer"
                           >
                             Limpiar
                           </button>
@@ -2481,29 +2551,49 @@ function App() {
                     {/* Sin resultados de búsqueda */}
                     {!isSearching && resultsQuery !== "" && results.length === 0 && (
                       <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center p-6 select-none">
-                        <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-white/50 shadow-md">
-                          <Search className="size-6 text-white/40" />
+                        <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-white/60 shadow-md">
+                          <Search className="size-6 text-white/60" />
                         </div>
                         <div className="flex flex-col gap-1 max-w-[260px]">
                           <p className="text-xs font-semibold text-white/90">Sin resultados</p>
-                          <p className="text-[11px] text-white/60">
+                          <p className="text-[11px] text-white/70">
                             No se encontró nada para "{resultsQuery}". Intenta con otras palabras clave.
                           </p>
                         </div>
                       </div>
                     )}
 
-                    {/* Pantalla vacía inicial de concentración si no hay nada en reproducción */}
+                    {/* Pantalla vacía inicial accionable cuando no hay nada en reproducción ni historial */}
                     {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && recentTracksMemo.length === 0 && (
-                      <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center p-6 select-none">
-                        <div className="size-14 rounded-2xl liquid-pill flex items-center justify-center text-teal-300/80 shadow-lg">
-                          <Headphones className="size-7" />
+                      <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center px-4 py-6 select-none">
+                        <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-teal-300 shadow-lg">
+                          <Headphones className="size-6" />
                         </div>
-                        <div className="flex flex-col gap-1">
-                          <p className="text-sm font-medium text-white/90">Espacio de concentración</p>
-                          <p className="text-xs text-white/60 max-w-[240px]">
-                            Busca cualquier tema en YouTube o pega un enlace directo y empieza tu sesión.
+                        <div className="flex flex-col gap-1.5">
+                          <h1 className="text-sm font-semibold text-white">
+                            ¿Qué quieres escuchar hoy?
+                          </h1>
+                          <p className="text-xs text-white/70 max-w-[270px] leading-relaxed">
+                            Escribe un artista o pega un enlace de YouTube y pulsa{" "}
+                            <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-white/85 border border-white/15">
+                              Enter
+                            </kbd>
                           </p>
+                        </div>
+                        <div className="flex max-w-[320px] flex-wrap items-center justify-center gap-2">
+                          {STARTER_CHIPS.map((chip) => (
+                            <button
+                              key={chip.id}
+                              type="button"
+                              onClick={() => {
+                                setQuery(chip.query);
+                                runSearch(chip.query);
+                              }}
+                              className="min-h-8 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-white/90 transition-colors hover:border-teal-400/40 hover:bg-teal-400/15 hover:text-teal-200 cursor-pointer"
+                            >
+                              {chip.label}
+                            </button>
+                          ))}
                         </div>
                       </div>
                     )}
@@ -2588,6 +2678,7 @@ function App() {
                   onVolumeCommit={handleVolumeCommit}
                   onToggleMute={handleToggleMute}
                   volume={volume}
+                  liveLyric={currentHeroLyric}
                   onSelectPreset={handleSelectPreset}
                   onCycleSpeed={handleCycleSpeed}
                   onOpenImmersive={() => setIsImmersiveOpen(true)}
@@ -2639,24 +2730,61 @@ function App() {
         onSelectPreset={handleSelectPreset}
         onToggleFocus={() => setIsFocusView((prev) => !prev)}
         onToggleImmersive={() => setIsImmersiveOpen((prev) => !prev)}
+        onToggleLyrics={handleToggleLyrics}
+        isLyricsOpen={isLyricsOpen}
         onToggleQueue={() => setIsQueueOpen((prev) => !prev)}
+        onFocusSearch={() => {
+          if (isFocusView) setIsFocusView(false);
+          window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        }}
+        isMac={IS_MAC}
         recentTracks={recentTracks}
         playerState={playerState}
       />
 
-      {/* Cadence Island Flotante */}
-      <CadenceIsland
-        isOpen={isIslandOpen}
-        onClose={() => setIsIslandOpen(false)}
-        playerState={playerState}
-        lyricsDoc={lyricsDoc}
-        onTogglePlayback={handleTogglePlayback}
-        onNext={handleNext}
-        onExpand={() => {
-          setIsIslandOpen(false);
-          setIsImmersiveOpen(true);
-        }}
-      />
+      {/* Diálogo de primera vez al ocultar en la bandeja del sistema */}
+      <Dialog.Root open={isTrayHintOpen} onOpenChange={setIsTrayHintOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md animate-in fade-in duration-150" />
+          <Dialog.Content
+            role="dialog"
+            aria-modal="true"
+            aria-label="Cadence en la bandeja del sistema"
+            className="fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-[360px] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-white/15 bg-[#0e141f]/95 p-4 text-white shadow-2xl outline-none flex flex-col gap-3.5 animate-in fade-in zoom-in-95 duration-150"
+          >
+            <Dialog.Title className="text-sm font-semibold text-white">
+              Minimizar a la bandeja del sistema
+            </Dialog.Title>
+            <Dialog.Description className="text-xs leading-relaxed text-white/75">
+              Cadence seguirá sonando en la bandeja del sistema. Para cerrarla del todo: clic derecho en el icono de la bandeja → Salir de Cadence
+            </Dialog.Description>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  markTrayHintSeen(window.localStorage);
+                  setIsTrayHintOpen(false);
+                  quit().catch(console.error);
+                }}
+                className="min-h-8 rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white/80 hover:bg-rose-500/20 hover:border-rose-400/40 hover:text-rose-200 transition-colors cursor-pointer"
+              >
+                Salir ahora
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  markTrayHintSeen(window.localStorage);
+                  setIsTrayHintOpen(false);
+                  getCurrentWindow().hide().catch(console.error);
+                }}
+                className="min-h-8 rounded-xl bg-teal-400 px-3 py-1.5 text-xs font-semibold text-[#022c22] hover:bg-teal-300 transition-colors cursor-pointer"
+              >
+                Entendido, ocultar
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Notificación Toast con Deshacer */}
       <ToastNotification toast={toast} onClose={() => setToast(null)} />

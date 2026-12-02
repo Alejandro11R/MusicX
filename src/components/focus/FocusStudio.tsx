@@ -335,7 +335,7 @@ function FocusRing({
           )}
           <span
             className={cn(
-              "text-[9px] font-semibold uppercase tracking-[0.22em]",
+              "text-[11px] font-semibold uppercase tracking-[0.14em]",
               tone.text,
             )}
           >
@@ -352,7 +352,7 @@ function FocusRing({
           {time}
         </span>
 
-        <span className="mt-1.5 max-w-[132px] text-[9.5px] leading-tight text-white/50">
+        <span className="mt-1.5 max-w-[144px] text-[11px] leading-tight text-white/70">
           {status}
         </span>
       </div>
@@ -393,19 +393,19 @@ function FocusPresets({
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30",
               active
                 ? "border-white/15 bg-white/[0.08] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_6px_16px_-10px_rgba(0,0,0,0.9)]"
-                : "text-white/60 hover:bg-white/[0.04] hover:text-white/85",
+                : "text-white/70 hover:bg-white/[0.04] hover:text-white",
               disabled && "cursor-not-allowed opacity-45 hover:bg-transparent",
             )}
           >
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1">
               <Icon
                 className={cn("size-3 transition-colors", active && tone.text)}
               />
-              <span className="whitespace-nowrap text-[10px] font-semibold tracking-wide">
+              <span className="whitespace-nowrap text-[11px] font-semibold tracking-normal">
                 {preset.label}
               </span>
             </span>
-            <span className="text-[9px] tabular-nums text-white/40">
+            <span className="text-[11px] tabular-nums text-white/60">
               {preset.focus} min
             </span>
 
@@ -440,8 +440,8 @@ function AutoPauseSwitch({
   return (
     <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.025] px-2.5 py-1.5">
       <div className="flex min-w-0 items-center gap-2">
-        <Volume2 className="size-3.5 shrink-0 text-white/40" />
-        <p className="truncate text-[10.5px] font-medium text-white/70">
+        <Volume2 className="size-3.5 shrink-0 text-white/60" />
+        <p className="truncate text-[11px] font-medium text-white/75">
           Auto-pausar música en descansos
         </p>
       </div>
@@ -505,7 +505,7 @@ function FocusMusicCard({
       </span>
 
       <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5 text-[9px] font-medium uppercase tracking-[0.18em] text-white/40">
+        <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-white/60">
           <span
             className={cn(
               "size-1 rounded-full",
@@ -516,12 +516,12 @@ function FocusMusicCard({
           />
           {track ? "Sonando para concentrarte" : "Música para concentrarte"}
         </span>
-        <span className="mt-0.5 block truncate text-[11px] font-medium text-white/85">
+        <span className="mt-0.5 block truncate text-[11px] font-medium text-white/85" title={track?.title ?? undefined}>
           {track?.title ?? "Elegir una pista"}
         </span>
       </span>
 
-      <span className="flex shrink-0 items-center gap-0.5 text-[9px] font-medium text-white/45 transition-colors group-hover:text-white/65">
+      <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-white/70 transition-colors group-hover:text-white">
         Biblioteca
         <ChevronRight className="size-3" />
       </span>
@@ -608,12 +608,12 @@ export const FocusStudio = React.memo(function FocusStudio({
             </span>
 
             <div className="min-w-0">
-              <p className="text-[9px] font-medium uppercase tracking-[0.2em] text-white/40">
+              <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-white/60">
                 Focus Studio
               </p>
               <p className="truncate text-[11px] font-medium text-white/80">
                 {meta.label}
-                <span className="text-white/35">
+                <span className="text-white/60">
                   {" "}
                   ·{" "}
                   {focusState.phase === "idle"
@@ -645,14 +645,14 @@ export const FocusStudio = React.memo(function FocusStudio({
               ))}
             </div>
 
-            <span className="text-[9px] tabular-nums text-white/40">
+            <span className="text-[11px] tabular-nums text-white/60">
               {focusState.sessions_completed} ses.
             </span>
 
             <button
               type="button"
               onClick={onClose}
-              className="ml-0.5 flex size-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-white/45 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30"
+              className="ml-0.5 flex size-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-white/70 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30"
               aria-label="Salir de Focus Studio (Esc). El temporizador sigue activo"
               title="Volver a la música (Esc)"
             >
@@ -687,7 +687,7 @@ export const FocusStudio = React.memo(function FocusStudio({
             <button
               type="button"
               onClick={onReset}
-              className="flex size-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/50 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30"
+              className="flex size-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30"
               aria-label="Reiniciar temporizador"
               title="Reiniciar temporizador"
             >
@@ -723,7 +723,7 @@ export const FocusStudio = React.memo(function FocusStudio({
               type="button"
               onClick={onSkip}
               disabled={focusState.phase === "idle"}
-              className="flex size-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/50 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-white/10 disabled:hover:bg-white/[0.04] disabled:hover:text-white/50"
+              className="flex size-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/30 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-white/10 disabled:hover:bg-white/[0.04] disabled:hover:text-white/70"
               aria-label="Saltar a la siguiente fase"
               title="Saltar fase"
             >
@@ -804,7 +804,7 @@ export const FocusWidget = React.memo(function FocusWidget({
             <Timer
               className={cn(
                 "size-3",
-                isRunning ? "text-teal-300" : "text-white/45",
+                isRunning ? "text-teal-300" : "text-white/60",
               )}
             />
           )}
@@ -826,7 +826,7 @@ export const FocusWidget = React.memo(function FocusWidget({
               ? "text-amber-100/90"
               : isRunning
                 ? "text-teal-50/90"
-                : "text-white/65",
+                : "text-white/70",
           )}
         >
           {label}
@@ -938,7 +938,7 @@ export const FocusNowPlayingDock = React.memo(function FocusNowPlayingDock({
           </p>
         </div>
 
-        <p className="truncate pl-3 text-[9.5px] text-white/45">
+        <p className="truncate pl-3 text-[11px] text-white/70" title={current?.artist || "Cadence"}>
           {current?.artist || "Cadence"}
         </p>
 
@@ -968,7 +968,7 @@ export const FocusNowPlayingDock = React.memo(function FocusNowPlayingDock({
         type="button"
         onClick={onNext}
         disabled={!current}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full text-white/55 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/40 disabled:opacity-40"
+        className="flex size-7 shrink-0 items-center justify-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/40 disabled:opacity-40"
         aria-label="Siguiente pista"
       >
         <SkipForward className="size-3.5" />
@@ -977,7 +977,7 @@ export const FocusNowPlayingDock = React.memo(function FocusNowPlayingDock({
       <button
         type="button"
         onClick={onOpenLibrary}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full text-white/55 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/40"
+        className="flex size-7 shrink-0 items-center justify-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-300/40"
         aria-label="Volver a la biblioteca sin detener el temporizador"
         title="Volver a la biblioteca"
       >

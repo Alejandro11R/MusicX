@@ -20,7 +20,7 @@ export function ToastNotification({ toast, onClose }: ToastNotificationProps) {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-20 right-6 z-50 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-neutral-900/95 border border-white/20 text-white shadow-2xl backdrop-blur-2xl animate-in fade-in slide-in-from-bottom-3 duration-150 max-w-sm"
+      className="fixed top-12 inset-x-3 mx-auto max-w-[360px] z-50 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-neutral-900/95 border border-white/20 text-white shadow-2xl backdrop-blur-2xl animate-in fade-in slide-in-from-top-2 duration-150"
     >
       <CheckCircle2 className="size-4 text-teal-300 shrink-0" />
       <span className="text-xs font-medium truncate flex-1">{toast.text}</span>
@@ -42,7 +42,7 @@ export function ToastNotification({ toast, onClose }: ToastNotificationProps) {
       <button
         type="button"
         onClick={onClose}
-        className="p-1 rounded-full text-white/40 hover:text-white"
+        className="p-1 rounded-full text-white/60 hover:text-white transition-colors"
         aria-label="Cerrar notificación"
       >
         <X className="size-3.5" />

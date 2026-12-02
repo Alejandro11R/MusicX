@@ -38,6 +38,6 @@ export default defineConfig(async () => ({
   },
   // Los worktrees de agentes (.worktrees/) tienen su propia copia de los tests.
   test: {
-    exclude: ["**/node_modules/**", "**/dist/**", "**/.worktrees/**"],
+    exclude: ["**/node_modules/**", "**/dist/**", "**/.worktrees/**", "**/.git/**"],
   },
 }));
