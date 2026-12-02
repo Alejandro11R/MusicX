@@ -42,3 +42,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Fase 5: auto-actualización (solo escritorio) y teclas multimedia del sistema
+# (SMTC en Windows, MPRIS por D-Bus puro en Linux).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
