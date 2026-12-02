@@ -16,6 +16,8 @@ jobs:
   windows:
     name: Build Windows installer
     runs-on: windows-latest
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,14 +75,25 @@ jobs:
         continue-on-error: true
         run: cd src-tauri && cargo test --lib -- --test-threads=1
 
+      # Con los secretos de firma configurados se genera el .exe.sig y el
+      # latest.json del auto-actualizador; sin ellos el instalador sale sin
+      # firmar (se instala igual, pero esa versión no se ofrece como update).
       - name: Build installer
-        run: npm run tauri build
+        shell: bash
         env:
-          # Firma el instalador para el auto-actualizador (genera el .exe.sig).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "Firmando el instalador para el auto-actualizador"
+            npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          else
+            echo "::warning::Sin TAURI_SIGNING_PRIVATE_KEY: instalador sin firma de actualización"
+            npm run tauri build
+          fi
 
       - name: Updater manifest (latest.json)
+        if: ${{ env.HAS_SIGNING_KEY == 'true' }}
         run: node scripts/make-latest-json.mjs src-tauri/target/release/bundle/nsis ${{ github.repository }}
 
       - name: Upload installer
