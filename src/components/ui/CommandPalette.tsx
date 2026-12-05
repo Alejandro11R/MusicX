@@ -18,6 +18,8 @@ import {
   Layers,
   Repeat,
   Radio,
+  Shuffle,
+  Moon,
   Sliders,
   X,
   History,
@@ -45,6 +47,8 @@ export interface CommandPaletteProps {
   isLyricsOpen?: boolean;
   onToggleQueue: () => void;
   onToggleRadio?: () => void;
+  onToggleShuffle?: () => void;
+  onSetSleepMinutes?: (minutes: number | null) => void;
   onFocusSearch?: () => void;
   isMac?: boolean;
   recentTracks: SearchResult[];
@@ -148,6 +152,8 @@ export function CommandPalette({
   isLyricsOpen,
   onToggleQueue,
   onToggleRadio,
+  onToggleShuffle,
+  onSetSleepMinutes,
   onFocusSearch,
   isMac = false,
   recentTracks,
@@ -184,7 +190,44 @@ export function CommandPalette({
               description: "Al acabarse la cola, seguir con canciones parecidas",
               keywords: "radio infinita mix autoplay parecidas continuar",
               icon: Radio,
+              active: !!playerState?.radio_enabled,
               execute: onToggleRadio,
+            },
+          ]
+        : []),
+      ...(onToggleShuffle
+        ? [
+            {
+              id: "toggle-shuffle",
+              category: "Comandos de Reproducción" as const,
+              label: playerState?.shuffle_enabled ? "Desactivar aleatorio" : "Mezclar cola siguiente",
+              description: "Reordenar aleatoriamente las próximas pistas",
+              keywords: "shuffle aleatorio mezclar cola",
+              icon: Shuffle,
+              active: !!playerState?.shuffle_enabled,
+              execute: onToggleShuffle,
+            },
+          ]
+        : []),
+      ...(onSetSleepMinutes
+        ? [
+            {
+              id: "sleep-30",
+              category: "Comandos de Reproducción" as const,
+              label: "Temporizador de sueño (30 min)",
+              description: "Pausar reproducción automáticamente tras 30 minutos",
+              keywords: "sleep sueno dormir temporizador 30",
+              icon: Moon,
+              execute: () => onSetSleepMinutes(30),
+            },
+            {
+              id: "sleep-off",
+              category: "Comandos de Reproducción" as const,
+              label: "Cancelar temporizador de sueño",
+              description: "Desactivar el apagado programado",
+              keywords: "sleep sueno cancelar apagar temporizador",
+              icon: Moon,
+              execute: () => onSetSleepMinutes(null),
             },
           ]
         : []),
@@ -336,6 +379,7 @@ export function CommandPalette({
     commandShortcut,
     playerState?.audio_preset,
     playerState?.radio_enabled,
+    playerState?.shuffle_enabled,
     recentTracks,
     onTogglePlayback,
     onNext,
@@ -348,6 +392,8 @@ export function CommandPalette({
     onToggleFocus,
     onToggleQueue,
     onToggleRadio,
+    onToggleShuffle,
+    onSetSleepMinutes,
     onFocusSearch,
     onClose,
     onSelectPreset,

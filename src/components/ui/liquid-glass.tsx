@@ -168,24 +168,24 @@ interface MeshBackgroundProps {
 
 export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
   const accent = playing
-    ? (palette?.primary ?? "rgba(45, 212, 191, 0.25)")
-    : "rgba(99, 102, 241, 0.15)"
+    ? (palette?.primary ?? "rgba(0, 245, 220, 0.28)")
+    : "rgba(124, 77, 255, 0.18)"
   const accent2 = playing
-    ? (palette?.secondary ?? "rgba(16, 185, 129, 0.2)")
-    : "rgba(139, 92, 246, 0.12)"
+    ? (palette?.secondary ?? "rgba(0, 176, 255, 0.22)")
+    : "rgba(0, 229, 255, 0.14)"
   const accent3 = playing
-    ? (palette?.ambient ?? "rgba(255, 255, 255, 0.06)")
-    : "rgba(255, 255, 255, 0.06)"
+    ? (palette?.ambient ?? "rgba(255, 255, 255, 0.08)")
+    : "rgba(255, 255, 255, 0.05)"
 
   return (
     <div className="mesh-bg">
       <div
         className="mesh-blob"
         style={{
-          width: "60vw",
-          height: "60vw",
-          top: "-10%",
-          left: "-10%",
+          width: "65vw",
+          height: "65vw",
+          top: "-14%",
+          left: "-12%",
           color: accent,
           animationDelay: "0s",
           transition: "color 900ms ease",
@@ -194,12 +194,12 @@ export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
       <div
         className="mesh-blob"
         style={{
-          width: "55vw",
-          height: "55vw",
-          bottom: "-5%",
-          right: "-5%",
+          width: "58vw",
+          height: "58vw",
+          bottom: "-10%",
+          right: "-8%",
           color: accent2,
-          animationDelay: "-4s",
+          animationDelay: "-6s",
           transition: "color 900ms ease",
         }}
       />
@@ -211,10 +211,11 @@ export function MeshBackground({ playing, palette }: MeshBackgroundProps) {
           top: "25%",
           left: "55%",
           color: accent3,
-          animationDelay: "-8s",
+          animationDelay: "-12s",
           transition: "color 900ms ease",
         }}
       />
+      <div className="mesh-vignette" />
     </div>
   )
 }

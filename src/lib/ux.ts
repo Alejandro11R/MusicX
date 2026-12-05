@@ -59,3 +59,30 @@ export function resolveImmersivePanels(
     showLyrics: activeTab === "lyrics",
   };
 }
+
+export const LOW_POWER_STORAGE_KEY = "cadence_low_power";
+
+/** Lee la preferencia de modo ligero visual desde almacenamiento local. */
+export function readLowPowerMode(
+  storage?: Pick<Storage, "getItem"> | null,
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(LOW_POWER_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Persiste el estado del modo ligero visual. */
+export function saveLowPowerMode(
+  enabled: boolean,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(LOW_POWER_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignorar errores de almacenamiento.
+  }
+}

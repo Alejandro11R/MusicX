@@ -222,6 +222,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::search::search,
             commands::playback::play,
+            commands::playback::play_tracks,
             commands::playback::pause,
             commands::playback::resume,
             commands::playback::get_last_session,
@@ -231,6 +232,7 @@ pub fn run() {
             commands::playback::seek,
             commands::playback::set_loop,
             commands::playback::set_radio,
+            commands::playback::set_shuffle,
             commands::playback::next,
             commands::playback::previous,
             commands::playback::get_queue,
@@ -240,6 +242,7 @@ pub fn run() {
             commands::playback::clear_queue,
             commands::playback::play_queue_index,
             commands::playback::play_queue_item,
+            commands::playback::move_queue_item,
             commands::playback::set_audio_preset,
             commands::playback::set_speed,
             commands::playback::start_focus,

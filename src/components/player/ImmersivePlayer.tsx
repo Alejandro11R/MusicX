@@ -7,11 +7,15 @@ import {
   SkipBack,
   SkipForward,
   Repeat,
+  Shuffle,
+  Radio,
+  Disc3,
+  Eye,
+  EyeOff,
   Volume2,
   VolumeX,
   Headphones,
   ArrowDown,
-  Sparkles,
   Search,
   RefreshCw,
   Music2,
@@ -20,6 +24,7 @@ import {
   Sliders,
   ChevronDown,
 } from "lucide-react";
+import { FavoriteButton } from "@/components/ui/FavoriteButton";
 import {
   SearchResult,
   PlayerState,
@@ -50,10 +55,16 @@ interface ImmersivePlayerProps {
   isLyricsLoading: boolean;
   isPlaying: boolean;
   isLooping: boolean;
+  radioEnabled?: boolean;
+  shuffleEnabled?: boolean;
+  isFavorite?: boolean;
   dragPosition: number | null;
   volume: number;
   onTogglePlayback: () => void;
   onToggleLoop: () => void;
+  onToggleRadio?: () => void;
+  onToggleShuffle?: () => void;
+  onToggleFavorite?: (track: SearchResult) => void;
   onPrevious: () => void;
   onNext: () => void;
   onSeekPreview: (seconds: number) => void;
@@ -82,10 +93,16 @@ export function ImmersivePlayer({
   isLyricsLoading: externalLoading,
   isPlaying,
   isLooping,
+  radioEnabled = false,
+  shuffleEnabled = false,
+  isFavorite = false,
   dragPosition,
   volume,
   onTogglePlayback,
   onToggleLoop,
+  onToggleRadio,
+  onToggleShuffle,
+  onToggleFavorite,
   onPrevious,
   onNext,
   onSeekPreview,
@@ -104,6 +121,9 @@ export function ImmersivePlayer({
   const [showVolumePopup, setShowVolumePopup] = useState(false);
   const [compactTab, setCompactTab] = useState<ImmersiveCompactTab>("cover");
   const [showPresets, setShowPresets] = useState(false);
+  const [isVinylMode, setIsVinylMode] = useState(false);
+  const [isSereneMode, setIsSereneMode] = useState(false);
+  const [lyricAdjustMs, setLyricAdjustMs] = useState(0);
 
   // Estados para búsqueda y recarga de letras
   const [internalLoading, setInternalLoading] = useState(false);
@@ -129,6 +149,7 @@ export function ImmersivePlayer({
     searches.current.track(currentTrack?.id ?? null);
     setCandidates([]);
     setShowSearchModal(false);
+    setLyricAdjustMs(0);
     return () => { requests.current.invalidate(); searches.current.invalidate(); };
   }, [currentTrack?.id]);
   const closeSearch = () => { searches.current.invalidate(); setCandidates([]); setShowSearchModal(false); };
@@ -153,7 +174,7 @@ export function ImmersivePlayer({
 
   const lines = lyricsDoc?.lines || [];
   const isSynced = Boolean(lyricsDoc?.synced && lines.length > 0);
-  const totalOffsetMs = lyricsDoc?.offset_ms || 0;
+  const totalOffsetMs = (lyricsDoc?.offset_ms || 0) + lyricAdjustMs;
   const currentMs = Math.max(0, Math.floor(interpolatedTime * 1000) + totalOffsetMs);
 
   const activeLineIndex = isSynced
@@ -237,6 +258,8 @@ export function ImmersivePlayer({
               closeSearch();
             } else if (showLyricCardModal) {
               setShowLyricCardModal(false);
+            } else if (isSereneMode) {
+              setIsSereneMode(false);
             } else {
               onClose();
             }
@@ -292,25 +315,75 @@ export function ImmersivePlayer({
           </div>
 
           {/* Barra superior de controles mínimos */}
+          {!isSereneMode ? (
           <header className="relative z-20 flex items-center justify-between px-4 py-3 sm:px-6 md:px-8">
-            <button
-              ref={closeButtonRef}
-              type="button"
-              onClick={onClose}
-              className="size-9 sm:size-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 border border-white/15 backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center transition-all cursor-pointer shadow-lg"
-              title="Salir del modo inmersivo (Esc)"
-              aria-label="Cerrar vista inmersiva"
-            >
-              <X className="size-4 sm:size-5" />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                ref={closeButtonRef}
+                type="button"
+                onClick={onClose}
+                className="size-9 sm:size-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 border border-white/15 backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center transition-all cursor-pointer shadow-lg"
+                title="Salir del modo inmersivo (Esc)"
+                aria-label="Cerrar vista inmersiva"
+              >
+                <X className="size-4 sm:size-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsVinylMode((v) => !v)}
+                aria-pressed={isVinylMode}
+                title={isVinylMode ? "Vista carátula cuadrada" : "Modo Vinilo Coleccionista"}
+                aria-label="Alternar modo vinilo"
+                className={cn(
+                  "size-9 rounded-full border backdrop-blur-md flex items-center justify-center transition-all cursor-pointer active:scale-95",
+                  isVinylMode
+                    ? "bg-[#00f5dc]/20 border-[#00f5dc]/45 text-[#00f5dc]"
+                    : "bg-white/10 hover:bg-white/20 border-white/15 text-white/85",
+                )}
+              >
+                <Disc3 className="size-4" />
+              </button>
+            </div>
 
             <div className="flex items-center gap-2">
               {isSynced && (
-                <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/15 backdrop-blur-md text-xs font-medium text-white/85 shadow-md">
-                  <Sparkles className="size-3.5 text-amber-300" />
-                  <span>Letras en vivo</span>
+                <div className="hidden lg:flex items-center gap-1 rounded-full bg-white/10 border border-white/15 backdrop-blur-md px-2.5 py-1 text-[11px] font-medium text-white/85">
+                  <button
+                    type="button"
+                    onClick={() => setLyricAdjustMs((v) => Math.max(-25000, v - 500))}
+                    className="px-1 text-white/75 hover:text-[#00f5dc] cursor-pointer"
+                    title="Retrasar letra -0.5s"
+                  >
+                    −0.5s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLyricAdjustMs(0)}
+                    className="px-1 font-mono tabular-nums text-[#00f5dc] cursor-pointer"
+                    title="Restablecer sincronización"
+                  >
+                    {lyricAdjustMs === 0 ? "Sync" : `${lyricAdjustMs > 0 ? "+" : ""}${(lyricAdjustMs / 1000).toFixed(1)}s`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLyricAdjustMs((v) => Math.min(25000, v + 500))}
+                    className="px-1 text-white/75 hover:text-[#00f5dc] cursor-pointer"
+                    title="Adelantar letra +0.5s"
+                  >
+                    +0.5s
+                  </button>
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={() => setIsSereneMode(true)}
+                className="size-9 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 border border-white/15 backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center transition-all cursor-pointer shadow-sm"
+                title="Escena Serena (ocultar controles)"
+                aria-label="Activar Escena Serena"
+              >
+                <EyeOff className="size-3.5" />
+              </button>
 
               <button
                 type="button"
@@ -336,7 +409,7 @@ export function ImmersivePlayer({
                 <button
                   type="button"
                   onClick={() => setShowLyricCardModal(true)}
-                  className="size-9 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 border border-white/15 backdrop-blur-md text-white/85 hover:text-teal-300 flex items-center justify-center transition-all cursor-pointer shadow-sm"
+                  className="size-9 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 border border-white/15 backdrop-blur-md text-white/85 hover:text-[#00f5dc] flex items-center justify-center transition-all cursor-pointer shadow-sm"
                   title="Generar Lyric Card estética para compartir"
                   aria-label="Generar Lyric Card para compartir"
                 >
@@ -345,8 +418,21 @@ export function ImmersivePlayer({
               )}
             </div>
           </header>
+          ) : (
+            <div className="relative z-20 flex justify-end px-6 py-4">
+              <button
+                type="button"
+                onClick={() => setIsSereneMode(false)}
+                className="liquid-glass-chrome inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-white hover:text-[#00f5dc] cursor-pointer"
+              >
+                <Eye className="size-3.5" />
+                <span>Mostrar controles</span>
+              </button>
+            </div>
+          )}
 
           {/* Selector segmentado por debajo de 768px (Portada / Letras) */}
+          {!isSereneMode && (
           <div className="relative z-20 flex md:hidden justify-center px-4 pb-2">
             <div
               role="tablist"
@@ -383,6 +469,7 @@ export function ImmersivePlayer({
               </button>
             </div>
           </div>
+          )}
 
           {/* Contenido Central: Tabs en <768px o Simetría 50/50 desde 768px */}
           <main className="relative z-10 flex-1 min-h-0 w-full max-w-6xl mx-auto px-4 sm:px-6 md:px-10 flex flex-col md:grid md:grid-cols-2 md:gap-12 items-center justify-center overflow-hidden">
@@ -395,17 +482,53 @@ export function ImmersivePlayer({
                 "md:flex flex-col items-center md:items-start justify-center max-w-md mx-auto w-full gap-3 sm:gap-4 my-auto py-2",
               )}
             >
-              {/* Carátula Grande en Alta Definición que escala según la altura de pantalla */}
-              <div className="relative size-36 sm:size-52 md:size-64 lg:size-72 max-h-[28vh] sm:max-h-[35vh] max-w-[28vh] sm:max-w-[35vh] shrink-0 overflow-hidden rounded-2xl border border-white/20 shadow-[0_20px_45px_-10px_rgba(0,0,0,0.9)] transition-all duration-300">
-                {currentTrack?.thumbnail_url ? (
-                  <img
-                    src={currentTrack.thumbnail_url}
-                    alt=""
-                    className="size-full object-cover"
-                  />
+              {/* Carátula Cuadrada o Vinilo Coleccionista (doble clic alterna) */}
+              <div
+                onDoubleClick={() => setIsVinylMode((v) => !v)}
+                title="Doble clic para alternar modo Vinilo"
+                className="relative flex items-center justify-center cursor-pointer"
+              >
+                {isVinylMode ? (
+                  <div className="relative size-44 sm:size-56 md:size-68 lg:size-76 flex items-center justify-center">
+                    <div
+                      className="animate-vinyl-spin relative size-full rounded-full border border-white/20 bg-[radial-gradient(circle,#1e2430_0%,#090b10_48%,#141822_52%,#06080c_72%,#121620_75%,#05070b_100%)] shadow-[0_24px_50px_rgba(0,0,0,0.9)] flex items-center justify-center"
+                      style={{ animationPlayState: isPlaying ? "running" : "paused" }}
+                    >
+                      <div className="size-[44%] overflow-hidden rounded-full border-2 border-white/25 shadow-inner">
+                        {currentTrack?.thumbnail_url ? (
+                          <img src={currentTrack.thumbnail_url} alt="" className="size-full object-cover" />
+                        ) : (
+                          <div className="size-full flex items-center justify-center bg-[#00f5dc]/20">
+                            <Headphones className="size-8 text-[#00f5dc]" />
+                          </div>
+                        )}
+                      </div>
+                      <span className="absolute size-3 rounded-full bg-[#05070b] border border-white/40" />
+                    </div>
+                    {/* Brazo metálico articulado */}
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        "pointer-events-none absolute -top-1 right-2 h-24 w-1.5 origin-top rounded-full bg-gradient-to-b from-slate-200 to-slate-500 shadow-md transition-transform duration-500",
+                        isPlaying ? "rotate-[22deg]" : "rotate-[4deg]",
+                      )}
+                    >
+                      <span className="absolute -top-1.5 -left-1 size-3.5 rounded-full bg-slate-300 border border-black/40" />
+                    </div>
+                  </div>
                 ) : (
-                  <div className="size-full flex items-center justify-center bg-teal-500/10">
-                    <Headphones className="size-16 text-teal-300" />
+                  <div className="relative size-36 sm:size-52 md:size-64 lg:size-72 max-h-[28vh] sm:max-h-[35vh] max-w-[28vh] sm:max-w-[35vh] shrink-0 overflow-hidden rounded-[18px] border border-white/20 shadow-[0_20px_45px_-10px_rgba(0,0,0,0.9)] transition-all duration-300">
+                    {currentTrack?.thumbnail_url ? (
+                      <img
+                        src={currentTrack.thumbnail_url}
+                        alt=""
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <div className="size-full flex items-center justify-center bg-[#00f5dc]/10">
+                        <Headphones className="size-16 text-[#00f5dc]" />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -419,6 +542,14 @@ export function ImmersivePlayer({
                   >
                     {currentTrack?.title || "Sin reproducción"}
                   </h1>
+                  {currentTrack && onToggleFavorite && !isSereneMode && (
+                    <FavoriteButton
+                      variant="pill"
+                      isFavorite={isFavorite}
+                      title={currentTrack.title}
+                      onToggle={() => onToggleFavorite(currentTrack)}
+                    />
+                  )}
                   {lyricsDoc?.source && lyricsDoc.source !== "none" && (
                     <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold uppercase tracking-wide bg-white/15 text-white/85 border border-white/15 shrink-0">
                       {lyricsDoc.source === "lrclib"
@@ -429,7 +560,7 @@ export function ImmersivePlayer({
                     </span>
                   )}
                   {speed !== 1.0 && (
-                    <span className="px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold bg-teal-400/20 text-teal-200 border border-teal-400/30 shrink-0">
+                    <span className="px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#00f5dc]/20 text-[#00f5dc] border border-[#00f5dc]/30 shrink-0">
                       {speed.toFixed(2)}x
                     </span>
                   )}
@@ -442,11 +573,14 @@ export function ImmersivePlayer({
                 </p>
               </div>
 
-              {/* Barra de progreso interactiva con hover preview de timestamp y tiempo restante */}
+              {!isSereneMode && (
+              <>
+              {/* Barra de progreso interactiva con Lyric-Lens */}
               <div className="w-full flex flex-col gap-0.5 pt-0.5">
                 <InteractiveTimeline
                   position={position}
                   duration={duration}
+                  lyricsDoc={lyricsDoc}
                   onSeekPreview={onSeekPreview}
                   onSeekCommit={onSeekCommit}
                   showLabels={false}
@@ -458,12 +592,29 @@ export function ImmersivePlayer({
               </div>
 
               {/* Botonera de Transporte Centrada y Simétrica */}
-              <div className="w-full flex items-center justify-center md:justify-start gap-2.5 sm:gap-4 pt-1 sm:pt-2">
+              <div className="w-full flex items-center justify-center md:justify-start gap-2 sm:gap-3 pt-1 sm:pt-2">
+                {onToggleShuffle && (
+                  <button
+                    type="button"
+                    onClick={onToggleShuffle}
+                    className={cn(
+                      "p-2 rounded-full border transition-all cursor-pointer",
+                      shuffleEnabled
+                        ? "bg-[#00f5dc]/20 text-[#00f5dc] border-[#00f5dc]/45"
+                        : "border-transparent text-white/70 hover:text-white hover:bg-white/10",
+                    )}
+                    title={shuffleEnabled ? "Aleatorio activo" : "Mezclar cola siguiente"}
+                    aria-label="Aleatorio"
+                  >
+                    <Shuffle className="size-4" />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={onToggleLoop}
                   className={cn(
-                    "p-2.5 rounded-full border transition-all cursor-pointer",
+                    "p-2 rounded-full border transition-all cursor-pointer",
                     isLooping
                       ? "bg-white/25 text-white border-white/40 shadow-sm"
                       : "border-transparent text-white/70 hover:text-white hover:bg-white/10"
@@ -509,12 +660,29 @@ export function ImmersivePlayer({
                   <SkipForward className="size-6 fill-current" />
                 </button>
 
+                {onToggleRadio && (
+                  <button
+                    type="button"
+                    onClick={onToggleRadio}
+                    className={cn(
+                      "p-2 rounded-full border transition-all cursor-pointer",
+                      radioEnabled
+                        ? "bg-[#00f5dc]/20 text-[#00f5dc] border-[#00f5dc]/45"
+                        : "border-transparent text-white/70 hover:text-white hover:bg-white/10",
+                    )}
+                    title={radioEnabled ? "Radio Infinita ON" : "Radio Infinita OFF"}
+                    aria-label="Radio Infinita"
+                  >
+                    <Radio className="size-4" />
+                  </button>
+                )}
+
                 {/* Control rápido de volumen en popover */}
                 <div className="relative">
                   <button
                     type="button"
                     onClick={() => setShowVolumePopup((prev) => !prev)}
-                    className="p-2.5 rounded-full text-white/70 hover:text-white hover:bg-white/10 transition-all cursor-pointer"
+                    className="p-2 rounded-full text-white/70 hover:text-white hover:bg-white/10 transition-all cursor-pointer"
                     title="Volumen"
                     aria-label="Control de volumen"
                   >
@@ -563,7 +731,7 @@ export function ImmersivePlayer({
                     aria-expanded={showPresets}
                     className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-medium text-white/85 transition-all cursor-pointer"
                   >
-                    <Sliders className="size-3.5 text-teal-300" />
+                    <Sliders className="size-3.5 text-[#00f5dc]" />
                     <span>Audio: {activePresetLabel}</span>
                     <ChevronDown
                       className={cn(
@@ -589,7 +757,7 @@ export function ImmersivePlayer({
                           className={cn(
                             "flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border transition-all cursor-pointer active:scale-95",
                             active
-                              ? "bg-white/25 border-white/45 text-white font-semibold shadow-sm"
+                              ? "bg-[#00f5dc]/20 border-[#00f5dc]/45 text-[#00f5dc] font-semibold shadow-sm"
                               : "bg-white/[0.06] border-white/10 text-white/70 hover:text-white hover:bg-white/[0.12]",
                           )}
                           title={`Preset ${preset.label}`}
@@ -601,6 +769,8 @@ export function ImmersivePlayer({
                     })}
                   </div>
                 </div>
+              )}
+              </>
               )}
             </div>
 

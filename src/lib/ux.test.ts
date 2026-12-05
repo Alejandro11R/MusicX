@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   formatCommandShortcut,
+  LOW_POWER_STORAGE_KEY,
   markTrayHintSeen,
+  readLowPowerMode,
   resolveImmersivePanels,
+  saveLowPowerMode,
   shouldShowTrayHint,
   STARTER_CHIPS,
   TRAY_HINT_STORAGE_KEY,
@@ -95,5 +98,24 @@ describe("resolveImmersivePanels", () => {
       showCover: true,
       showLyrics: true,
     });
+  });
+});
+
+describe("low power mode helpers", () => {
+  it("reads and writes low power flag safely", () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    };
+    expect(readLowPowerMode(storage)).toBe(false);
+    saveLowPowerMode(true, storage);
+    expect(store.get(LOW_POWER_STORAGE_KEY)).toBe("1");
+    expect(readLowPowerMode(storage)).toBe(true);
+    saveLowPowerMode(false, storage);
+    expect(readLowPowerMode(storage)).toBe(false);
+    expect(readLowPowerMode(null)).toBe(false);
   });
 });

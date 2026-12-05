@@ -17,6 +17,15 @@ pub async fn play(
 }
 
 #[tauri::command]
+pub async fn play_tracks(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+    tracks: Vec<SearchResult>,
+    start_index: usize,
+) -> Result<(), CadenceError> {
+    orchestrator.play_tracks(tracks, start_index).await
+}
+
+#[tauri::command]
 pub async fn next(
     orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
 ) -> Result<(), CadenceError> {
@@ -86,6 +95,15 @@ pub async fn play_queue_item(
 }
 
 #[tauri::command]
+pub async fn move_queue_item(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+    from_index: usize,
+    to_index: usize,
+) -> Result<bool, CadenceError> {
+    Ok(orchestrator.move_queue_item(from_index, to_index).await)
+}
+
+#[tauri::command]
 pub async fn pause(
     orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
 ) -> Result<(), CadenceError> {
@@ -119,6 +137,15 @@ pub async fn set_radio(
     enabled: bool,
 ) -> Result<(), CadenceError> {
     orchestrator.set_radio(enabled).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_shuffle(
+    orchestrator: tauri::State<'_, Arc<PlayerOrchestrator>>,
+    enabled: bool,
+) -> Result<(), CadenceError> {
+    orchestrator.set_shuffle(enabled).await;
     Ok(())
 }
 

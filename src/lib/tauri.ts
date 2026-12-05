@@ -43,6 +43,7 @@ export interface PlayerState {
   volume: number;
   looping: boolean;
   radio_enabled: boolean;
+  shuffle_enabled?: boolean;
   /** false mientras el backend está reconectando con mpv. */
   connected: boolean;
   audio_preset?: AudioPreset;
@@ -129,6 +130,7 @@ export type OrchestratorEvent =
   | { type: "ConnectionChanged"; data: { connected: boolean } }
   | { type: "QueueUpdated"; data: QueueItem[] }
   | { type: "RadioChanged"; data: boolean }
+  | { type: "ShuffleChanged"; data: boolean }
   | { type: "AudioPresetChanged"; data: AudioPreset }
   | { type: "SpeedChanged"; data: number }
   | { type: "Progress"; data: { position_seconds: number; duration_seconds: number } };
@@ -139,6 +141,10 @@ export function search(query: string, limit: number): Promise<SearchResult[]> {
 
 export function play(track: SearchResult): Promise<void> {
   return invoke("play", { track });
+}
+
+export function playTracks(tracks: SearchResult[], startIndex = 0): Promise<void> {
+  return invoke("play_tracks", { tracks, startIndex });
 }
 
 export function pause(): Promise<void> {
@@ -177,6 +183,10 @@ export function setRadio(enabled: boolean): Promise<void> {
   return invoke("set_radio", { enabled });
 }
 
+export function setShuffle(enabled: boolean): Promise<void> {
+  return invoke("set_shuffle", { enabled });
+}
+
 export function nextTrack(): Promise<void> {
   return invoke("next");
 }
@@ -211,6 +221,10 @@ export function playQueueIndex(index: number): Promise<void> {
 
 export function playQueueItem(id: string): Promise<void> {
   return invoke("play_queue_item", { id });
+}
+
+export function moveQueueItem(fromIndex: number, toIndex: number): Promise<boolean> {
+  return invoke("move_queue_item", { fromIndex, toIndex });
 }
 
 export function setAudioPreset(preset: AudioPreset): Promise<void> {

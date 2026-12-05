@@ -24,12 +24,18 @@ pub struct SessionSnapshot {
     pub last_track: Option<SearchResult>,
     #[serde(default)]
     pub last_position_seconds: f64,
-    #[serde(default)]
+    #[serde(default = "default_radio_enabled")]
     pub radio_enabled: bool,
+    #[serde(default)]
+    pub shuffle_enabled: bool,
 }
 
 fn default_volume() -> f64 {
     100.0
+}
+
+fn default_radio_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -62,6 +68,7 @@ impl SessionSnapshot {
         volume: f64,
         last: Option<LastSession>,
         radio_enabled: bool,
+        shuffle_enabled: bool,
     ) -> Self {
         let (last_track, last_position_seconds) = last.map_or((None, 0.0), |last| {
             (Some(last.track), last.position_seconds)
@@ -73,6 +80,7 @@ impl SessionSnapshot {
             last_track,
             last_position_seconds,
             radio_enabled,
+            shuffle_enabled,
         }
     }
 
@@ -184,13 +192,13 @@ pub(super) mod tests {
         let dir = temp_dir();
         let path = dir.join("session.json");
         let last = saved_track();
-        let snapshot = SessionSnapshot::new(vec![last.track.clone()], 32.0, Some(last), true);
+        let snapshot = SessionSnapshot::new(vec![last.track.clone()], 32.0, Some(last), true, true);
         snapshot.write(&path).unwrap();
         assert_eq!(SessionSnapshot::load(&path), Some(snapshot));
         fs::write(&path, r#"{"version":1}"#).unwrap();
         assert_eq!(
             SessionSnapshot::load(&path),
-            Some(SessionSnapshot::new(vec![], 100.0, None, false))
+            Some(SessionSnapshot::new(vec![], 100.0, None, true, false))
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -211,14 +219,14 @@ pub(super) mod tests {
         let dir = temp_dir();
         let path = dir.join("session.json");
         for volume in [10.0, 20.0] {
-            let snapshot = SessionSnapshot::new(vec![], volume, None, false);
+            let snapshot = SessionSnapshot::new(vec![], volume, None, false, false);
             snapshot.write(&path).unwrap();
             assert_eq!(SessionSnapshot::load(&path), Some(snapshot));
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let blocked = dir.join("blocked");
         fs::create_dir(&blocked).unwrap();
-        assert!(SessionSnapshot::new(vec![], 100.0, None, false)
+        assert!(SessionSnapshot::new(vec![], 100.0, None, false, false)
             .write(&blocked)
             .is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);

@@ -9,44 +9,66 @@ import React, {
 } from "react";
 import { Dialog } from "radix-ui";
 import {
-  Clock,
-  Heart,
-  History,
+  ArrowLeft,
+  Compass,
   Headphones,
+  Heart,
+  Library,
   Link2,
+  ListMusic,
   Loader2,
   Maximize2,
   Minus,
+  Play,
+  Radio,
   Search,
   Sparkles,
+  Timer,
   X,
+  Zap,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { CadenceLogo } from "@/components/ui/CadenceLogo";
 import { GlassButton, MeshBackground, GlassPanel } from "@/components/ui/liquid-glass";
+import { ExploreView } from "@/components/explore/ExploreView";
 import {
   FocusNowPlayingDock,
   FocusStudio,
   FocusWidget,
 } from "@/components/focus/FocusStudio";
+import { LibraryView, type LibrarySubTab } from "@/components/library/LibraryView";
 import { QueuePanel } from "@/components/library/QueuePanel";
-import { RecentTrackItem } from "@/components/library/RecentTrackItem";
 import { SearchResultItem } from "@/components/library/SearchResultItem";
 import { LyricsPanel } from "@/components/lyrics/LyricsPanel";
-import { AlbumHero } from "@/components/player/AlbumHero";
 import { ImmersivePlayer } from "@/components/player/ImmersivePlayer";
 import { NowPlaying } from "@/components/player/NowPlaying";
 import { NowPlayingMiniDock } from "@/components/player/NowPlayingMiniDock";
 import { CommandPalette } from "@/components/ui/CommandPalette";
 import { ToastNotification, type ToastMessage } from "@/components/ui/ToastNotification";
+import { UpdateNotice } from "@/components/ui/UpdateNotice";
 import { useAppShortcuts } from "@/hooks/useAppShortcuts";
 import { useDesktopWindow } from "@/hooks/useDesktopWindow";
-import { UpdateNotice } from "@/components/ui/UpdateNotice";
+import { computeMusicalPulse } from "@/lib/explore";
 import { FAVORITES_STORAGE_KEY, parseFavorites, toggleFavorite } from "@/lib/favorites";
+import { findLocalMatches } from "@/lib/local-search";
+import {
+  addTrackToPlaylist,
+  createPlaylist,
+  deletePlaylist,
+  parsePlaylists,
+  PLAYLISTS_STORAGE_KEY,
+  removeTrackFromPlaylist,
+  type UserPlaylist,
+} from "@/lib/playlists";
+import {
+  SLEEP_TIMER_OFF,
+  startMinutesSleepTimer,
+  type SleepTimerState,
+} from "@/lib/sleep-timer";
 import { cn } from "@/lib/utils";
 import {
-  formatDuration,
   formatHealthDiagnostic,
   safePosition,
   seekTarget,
@@ -59,6 +81,7 @@ import { findActiveLineIndex } from "@/lib/lyrics";
 import {
   search,
   play,
+  playTracks,
   pause,
   resume,
   stop,
@@ -70,9 +93,11 @@ import {
   getQueue,
   addToQueue,
   removeFromQueue,
+  moveQueueItem,
   clearQueue,
   playQueueItem,
   setRadio,
+  setShuffle,
   getLastSession,
   resumeSession,
   type LastSession,
@@ -103,21 +128,17 @@ import {
   type LyricsEvent,
 } from "./lib/tauri";
 import {
-  STARTER_CHIPS,
   shouldShowTrayHint,
   markTrayHintSeen,
+  readLowPowerMode,
+  saveLowPowerMode,
 } from "./lib/ux";
 import { playbackPosition, usePlaybackSelector } from "@/lib/playback-position";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
-const POLL_INTERVAL_MS = 5000; // Fallback polling every 5s
+const POLL_INTERVAL_MS = 5000;
 const RECENT_STORAGE_KEY = "cadence_recent_tracks";
-// Tras un seek, ignoramos los `Progress` que aún traen la posición vieja
-// (mpv tarda uno o dos ticks en reflejar el salto) para que el thumb no
-// rebote visualmente.
 const SEEK_GUARD_MS = 1200;
-
-// ===== Main App =====
 
 function App() {
   const [query, setQuery] = useState("");
@@ -129,11 +150,12 @@ function App() {
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
   const playGenerationRef = useRef(0);
   const [playerState, setPlayerState] = useState<PlayerState | null>(null);
-  // Estado completo leído del backend: su posición es la autoritativa.
+
   const applyPlayerState = useCallback((state: PlayerState) => {
     playbackPosition.set(state.position_seconds);
     setPlayerState(state);
   }, []);
+
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const [recentTracks, setRecentTracks] = useState<SearchResult[]>([]);
   const [favorites, setFavorites] = useState<SearchResult[]>(() => {
@@ -143,8 +165,15 @@ function App() {
       return [];
     }
   });
-  const [homeTab, setHomeTab] = useState<"recent" | "favorites">("recent");
-  // Última sesión guardada por el backend: se ofrece "Continuar" sin reproducir solo.
+  const [playlists, setPlaylists] = useState<UserPlaylist[]>(() => {
+    try {
+      return parsePlaylists(localStorage.getItem(PLAYLISTS_STORAGE_KEY));
+    } catch {
+      return [];
+    }
+  });
+  const [mainTab, setMainTab] = useState<"explore" | "library">("explore");
+  const [librarySubTab, setLibrarySubTab] = useState<LibrarySubTab>("favorites");
   const [lastSession, setLastSession] = useState<LastSession | null>(null);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
@@ -158,9 +187,18 @@ function App() {
   const [isTrayHintOpen, setIsTrayHintOpen] = useState(false);
   const [retrySearchQuery, setRetrySearchQuery] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [lowPowerMode, setLowPowerMode] = useState<boolean>(() => {
+    try {
+      return readLowPowerMode(window.localStorage);
+    } catch {
+      return false;
+    }
+  });
+  const [sleepTimer, setSleepTimer] = useState<SleepTimerState>(SLEEP_TIMER_OFF);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const playerStateRef = useRef<PlayerState | null>(null);
+  const sleepTimerRef = useRef<SleepTimerState>(SLEEP_TIMER_OFF);
   const prevVolumeRef = useRef<number>(100);
   const prevSearchingRef = useRef(false);
   const lastSearchedQueryRef = useRef("");
@@ -175,6 +213,32 @@ function App() {
   const readPlayerState = useCallback((authoritative = false) =>
     lyricsOwner.current.readState(getState, applyPlayerState, authoritative), []);
   useEffect(() => () => lyricsOwner.current.dispose(), []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-low-power", lowPowerMode ? "true" : "false");
+    try {
+      saveLowPowerMode(lowPowerMode, window.localStorage);
+    } catch {
+      // Ignorar errores de almacenamiento.
+    }
+  }, [lowPowerMode]);
+
+  useEffect(() => {
+    sleepTimerRef.current = sleepTimer;
+    if (sleepTimer.mode !== "countdown" || sleepTimer.endsAtMs === null) return;
+    const interval = window.setInterval(() => {
+      if (sleepTimer.endsAtMs !== null && Date.now() >= sleepTimer.endsAtMs) {
+        window.clearInterval(interval);
+        setSleepTimer(SLEEP_TIMER_OFF);
+        pause().catch(console.error);
+        setToast({
+          id: `sleep-${Date.now()}`,
+          text: "Temporizador completado: música en pausa",
+        });
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [sleepTimer]);
 
   // Desvanecimiento automático del Toast
   useEffect(() => {
@@ -205,6 +269,7 @@ function App() {
 
   // Seguimiento suave del cursor para brillo especular Liquid Glass 2.0
   useEffect(() => {
+    if (lowPowerMode) return;
     let rafId: number | null = null;
     const handlePointerMove = (e: MouseEvent) => {
       if (rafId) cancelAnimationFrame(rafId);
@@ -218,7 +283,7 @@ function App() {
       if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener("pointermove", handlePointerMove);
     };
-  }, []);
+  }, [lowPowerMode]);
 
   const { isWide, isMaximized, handleToggleMaximize, isDragOver } = useDesktopWindow(handlePlay);
 
@@ -233,7 +298,6 @@ function App() {
   useEffect(() => {
     searchInputRef.current?.focus();
 
-    // Cargar historial reciente
     try {
       const stored = localStorage.getItem(RECENT_STORAGE_KEY);
       if (stored) {
@@ -247,12 +311,10 @@ function App() {
       .then(setLastSession)
       .catch((e) => console.warn("No se pudo leer la última sesión:", e));
 
-    // Cargar cola inicial y focus
     getQueue().then(setQueue).catch(console.error);
     focusOwner.current.read(getFocusState).catch(console.error);
     const unlistenFocusPromise = listenFocusEvents((state) => focusOwner.current.event(state));
 
-    // Health check inicial
     health()
       .then((h) => {
         const diagnostic = formatHealthDiagnostic(h);
@@ -264,7 +326,6 @@ function App() {
 
     let isMounted = true;
 
-    // Suscribirse a eventos del orquestador
     const unlistenOrchPromise = listenOrchestratorEvents(handleOrchestratorEvent);
     unlistenOrchPromise
       .then((unlisten) => {
@@ -276,15 +337,12 @@ function App() {
       })
       .catch(console.error);
 
-    // Suscribirse a eventos Tauri (para que el backend emita)
     subscribeEvents().catch((err) => console.error("subscribeEvents failed:", err));
 
-    // Suscribirse a eventos de letras
     const unlistenLyricsPromise = listenLyricsEvents((event: LyricsEvent) => {
       lyricsOwner.current.event(event);
     });
 
-    // Fallback polling (cada 5s) solo para recovery
     const poll = async () => {
       try {
         await readPlayerState(true);
@@ -305,13 +363,9 @@ function App() {
     };
   }, []);
 
-  // Manejar eventos del orquestador
   const handleOrchestratorEvent = useCallback((event: OrchestratorEvent) => {
     switch (event.type) {
       case "Progress":
-        // La posición va a `playbackPosition` (fuera del estado de React) para
-        // que el tick de 2 Hz no re-renderice toda la app. Mientras se arrastra
-        // el slider, NowPlaying ignora esto y usa `dragPosition`.
         {
           const guard = seekGuardRef.current;
           let position = event.data.position_seconds;
@@ -319,7 +373,6 @@ function App() {
             if (Date.now() - guard.at > SEEK_GUARD_MS) {
               seekGuardRef.current = null;
             } else if (Math.abs(position - guard.target) > 1.5) {
-              // mpv todavía reporta la posición anterior al seek.
               position = playbackPosition.get();
             } else {
               seekGuardRef.current = null;
@@ -351,6 +404,9 @@ function App() {
       case "RadioChanged":
         setPlayerState((prev) => (prev ? { ...prev, radio_enabled: event.data } : prev));
         break;
+      case "ShuffleChanged":
+        setPlayerState((prev) => (prev ? { ...prev, shuffle_enabled: event.data } : prev));
+        break;
       case "SpeedChanged":
         setPlayerState((prev) => (prev ? { ...prev, speed: event.data } : prev));
         break;
@@ -359,9 +415,6 @@ function App() {
         readPlayerState().catch(console.error);
         break;
       case "TrackStarted":
-        // Recuperación del mismo stream (orchestrator recovery): el backend no
-        // pide letras otra vez, así que reiniciar aquí dejaba el spinner girando
-        // para siempre. Se conserva el estado de letras de esa pista.
         if (lyricsOwner.current.matches(event.data.id)) {
           readPlayerState().catch(console.error);
           break;
@@ -373,6 +426,16 @@ function App() {
         readPlayerState().catch(console.error);
         break;
       case "TrackEnded":
+        if (event.data.reason === "eof" && sleepTimerRef.current.mode === "end_of_track") {
+          setSleepTimer(SLEEP_TIMER_OFF);
+          pause().catch(console.error);
+          setToast({
+            id: `sleep-eot-${Date.now()}`,
+            text: "Temporizador completado al finalizar la pista",
+          });
+        }
+        readPlayerState().catch(console.error);
+        break;
       case "StateChanged":
         readPlayerState().catch(console.error);
         break;
@@ -431,6 +494,14 @@ function App() {
     }
   }, []);
 
+  const handleMoveQueueItem = useCallback(async (fromIndex: number, toIndex: number) => {
+    try {
+      await moveQueueItem(fromIndex, toIndex);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, []);
+
   const handleClearQueue = useCallback(async () => {
     try {
       await clearQueue();
@@ -442,9 +513,18 @@ function App() {
   const handleToggleLyrics = useCallback(() => {
     setIsLyricsOpen((prev) => {
       const next = !prev;
+      if (next) setIsQueueOpen(false);
       return next;
     });
-  }, [lyricsDoc, playerState?.current]);
+  }, []);
+
+  const handleToggleQueue = useCallback(() => {
+    setIsQueueOpen((prev) => {
+      const next = !prev;
+      if (next) setIsLyricsOpen(false);
+      return next;
+    });
+  }, []);
 
   // Auto-cargar letra si el modo inmersivo o el panel de letras se abren sin letra cargada
   useEffect(() => {
@@ -465,7 +545,6 @@ function App() {
       }), () => true, current.id);
     }
   }, [isImmersiveOpen, isLyricsOpen, playerState?.current?.id, lyricsDoc]);
-
 
   const handlePlayQueueItem = useCallback(async (itemId: string) => {
     try {
@@ -513,8 +592,6 @@ function App() {
       await setAudioPreset(preset);
     } catch (err) {
       setError(String(err));
-      // mpv lo rechazó: el backend sigue informando el valor aplicado de
-      // verdad, así que se re-lee para quitar el resaltado optimista.
       readPlayerState().catch(console.error);
     }
   }, []);
@@ -528,8 +605,6 @@ function App() {
       await setSpeed(nextSpeed);
     } catch (err) {
       setError(String(err));
-      // mpv lo rechazó: el backend sigue informando el valor aplicado de
-      // verdad, así que se re-lee para quitar el resaltado optimista.
       readPlayerState().catch(console.error);
     }
   }, []);
@@ -598,7 +673,7 @@ function App() {
   function saveToRecent(track: SearchResult) {
     setRecentTracks((prev) => {
       const filtered = prev.filter((t) => t.id !== track.id);
-      const updated = [track, ...filtered].slice(0, 8);
+      const updated = [track, ...filtered].slice(0, 12);
       try {
         localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(updated));
       } catch (e) {
@@ -608,10 +683,10 @@ function App() {
     });
   }
 
-  // Favoritos: estable para que las filas memoizadas no se re-rendericen.
   const handleToggleFavorite = useCallback((track: SearchResult) => {
     setFavorites((prev) => toggleFavorite(prev, track));
   }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
@@ -619,7 +694,40 @@ function App() {
       console.error("Error al guardar favoritos:", e);
     }
   }, [favorites]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PLAYLISTS_STORAGE_KEY, JSON.stringify(playlists));
+    } catch (e) {
+      console.error("Error al guardar playlists:", e);
+    }
+  }, [playlists]);
+
   const favoriteIds = useMemo(() => new Set(favorites.map((t) => t.id)), [favorites]);
+
+  const handleCreatePlaylist = useCallback((name: string) => {
+    setPlaylists((prev) => createPlaylist(prev, name));
+    setToast({
+      id: `pl-create-${Date.now()}`,
+      text: `Playlist creada: ${name}`,
+    });
+  }, []);
+
+  const handleDeletePlaylist = useCallback((playlistId: string) => {
+    setPlaylists((prev) => deletePlaylist(prev, playlistId));
+  }, []);
+
+  const handleAddTrackToPlaylist = useCallback((playlistId: string, track: SearchResult) => {
+    setPlaylists((prev) => addTrackToPlaylist(prev, playlistId, track));
+    setToast({
+      id: `pl-add-${Date.now()}`,
+      text: `Añadida a playlist: ${track.title}`,
+    });
+  }, []);
+
+  const handleRemoveTrackFromPlaylist = useCallback((playlistId: string, trackId: string) => {
+    setPlaylists((prev) => removeTrackFromPlaylist(prev, playlistId, trackId));
+  }, []);
 
   const handleToggleRadio = useCallback(async () => {
     const next = !(playerStateRef.current?.radio_enabled ?? false);
@@ -628,7 +736,7 @@ function App() {
       await setRadio(next);
       setToast({
         id: `radio-${Date.now()}`,
-        text: next ? "Radio activada" : "Radio desactivada",
+        text: next ? "Radio infinita activada" : "Radio infinita desactivada",
       });
     } catch (err) {
       setError(String(err));
@@ -636,7 +744,21 @@ function App() {
     }
   }, [readPlayerState]);
 
-  // En cuanto suena algo, la tarjeta "Continuar" deja de tener sentido.
+  const handleToggleShuffle = useCallback(async () => {
+    const next = !(playerStateRef.current?.shuffle_enabled ?? false);
+    setPlayerState((prev) => (prev ? { ...prev, shuffle_enabled: next } : prev));
+    try {
+      await setShuffle(next);
+      setToast({
+        id: `shuffle-${Date.now()}`,
+        text: next ? "Modo aleatorio activado" : "Modo aleatorio desactivado",
+      });
+    } catch (err) {
+      setError(String(err));
+      readPlayerState().catch(console.error);
+    }
+  }, [readPlayerState]);
+
   useEffect(() => {
     if (playerState?.current) setLastSession(null);
   }, [playerState?.current]);
@@ -707,16 +829,12 @@ function App() {
     }
   }
 
-  // Referencia estable a la última versión de handlePlay: las filas
-  // memoizadas la reciben sin re-renderizarse en cada tick de progreso.
   const handlePlayRef = useRef<(track: SearchResult) => Promise<void>>(async () => {});
   const playTrack = useCallback((track: SearchResult) => {
     void handlePlayRef.current(track);
   }, []);
 
   async function handlePlay(track: SearchResult) {
-    // Cada clic invalida los anteriores: si A termina después de pedir B, A no
-    // debe quitar el spinner de B ni mostrar su error.
     const generation = ++playGenerationRef.current;
     const isCurrent = () => generation === playGenerationRef.current;
     setError(null);
@@ -735,6 +853,40 @@ function App() {
   useLayoutEffect(() => {
     handlePlayRef.current = handlePlay;
   });
+
+  const handlePlayTrackList = useCallback(async (tracks: SearchResult[], startIndex: number) => {
+    if (!tracks.length) return;
+    const idx = Math.max(0, Math.min(startIndex, tracks.length - 1));
+    const chosen = tracks[idx];
+    const generation = ++playGenerationRef.current;
+    const isCurrent = () => generation === playGenerationRef.current;
+    setError(null);
+    setLoadingTrackId(chosen.id);
+    setDragPosition(null);
+    seekGuardRef.current = null;
+    saveToRecent(chosen);
+    try {
+      await playTracks(tracks, idx);
+    } catch (err) {
+      if (isCurrent()) setError(String(err));
+    } finally {
+      if (isCurrent()) setLoadingTrackId(null);
+    }
+  }, []);
+
+  const handleQuickSearch = useCallback((q: string) => {
+    setIsFocusView(false);
+    setQuery(q);
+    void runSearch(q);
+  }, []);
+
+  const clearSearchView = useCallback(() => {
+    searchOwner.current.invalidate();
+    setQuery("");
+    setResults([]);
+    setResultsQuery("");
+    setSelectedIndex(null);
+  }, []);
 
   function handleSearchKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter") {
@@ -773,7 +925,6 @@ function App() {
 
     const wasPlaying = state.status === "Playing";
     setError(null);
-    // Optimista: el icono responde al instante; el evento/estado confirma.
     setPlayerState((prev) =>
       prev ? { ...prev, status: wasPlaying ? "Paused" : "Playing" } : prev,
     );
@@ -820,7 +971,6 @@ function App() {
     }
   }
 
-  /** Preview local: el slider se mueve sin saturar el IPC de mpv. */
   function handleVolumePreview(level: number) {
     const volume = Math.round(level);
     if (volume > 0) {
@@ -829,7 +979,6 @@ function App() {
     setPlayerState((prev) => (prev ? { ...prev, volume } : prev));
   }
 
-  /** Commit al soltar el slider: aquí sí hablamos con mpv. */
   async function handleVolumeCommit(level: number) {
     const volume = Math.round(level);
     handleVolumePreview(volume);
@@ -885,16 +1034,26 @@ function App() {
   const volume = playerState?.volume ?? 100;
   const isPlaying = playerState?.status === "Playing";
   const isLooping = playerState?.looping ?? false;
+  const radioEnabled = playerState?.radio_enabled ?? false;
+  const shuffleEnabled = playerState?.shuffle_enabled ?? false;
   const isTrackLoading = loadingTrackId !== null;
 
-  // Memoized derived values
   const searchResults = useMemo(() => results, [results]);
   const recentTracksMemo = useMemo(() => recentTracks, [recentTracks]);
-  // Sin recientes, la pestaña "Recientes" no tendría nada: se muestran favoritos.
-  const libraryTab = homeTab === "recent" && recentTracksMemo.length === 0 ? "favorites" : homeTab;
-  const libraryList = libraryTab === "favorites" ? favorites : recentTracksMemo;
+  const localMatches = useMemo(
+    () =>
+      findLocalMatches(query, {
+        favorites,
+        playlists,
+        recentTracks: recentTracksMemo,
+      }),
+    [query, favorites, playlists, recentTracksMemo],
+  );
   const albumPalette = useAlbumPalette(playerState?.current?.thumbnail_url);
-  // Selector: App solo se re-renderiza cuando cambia la línea, no a 2 Hz.
+  const pulse = useMemo(
+    () => computeMusicalPulse(recentTracksMemo, favorites, playlists),
+    [recentTracksMemo, favorites, playlists],
+  );
   const currentHeroLyric = usePlaybackSelector((positionSeconds) => {
     const lines = lyricsDoc?.lines ?? [];
     if (!lines.length || !lyricsDoc?.synced) return null;
@@ -902,66 +1061,149 @@ function App() {
     return idx >= 0 && lines[idx]?.text?.trim() ? lines[idx].text : null;
   });
 
+  const hasActiveSearch =
+    isSearching || results.length > 0 || resultsQuery !== "";
+
   return (
     <main className="flex h-screen w-screen">
       <MeshBackground playing={isPlaying} palette={albumPalette} />
-      <GlassPanel pressed={false} className="relative flex h-full w-full flex-col gap-3 rounded-none border-0 px-4 pt-2 pb-4 overflow-hidden">
+      <GlassPanel
+        pressed={false}
+        className="relative flex h-full w-full flex-col gap-2.5 rounded-none border-0 px-3 sm:px-4 pt-2 pb-2.5 overflow-hidden bg-transparent shadow-none"
+      >
         {isDragOver && (
-          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 backdrop-blur-md border-2 border-dashed border-teal-400 select-none animate-in fade-in duration-150">
-            <Headphones className="size-12 text-teal-300 animate-bounce" />
+          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 backdrop-blur-md border-2 border-dashed border-[#00f5dc] select-none animate-in fade-in duration-150">
+            <Headphones className="size-12 text-[#00f5dc] animate-bounce" />
             <div className="text-center">
               <p className="text-sm font-semibold text-white">Suelta canciones aquí</p>
               <p className="text-xs text-white/70">Reproducción instantánea (.mp3, .flac, .wav, .m4a, .opus)</p>
             </div>
           </div>
         )}
-        {/* Barra superior con arrastre nativo y controles Apple Glass */}
+
+        {/* Barra superior de escritorio: Marca + Buscador Liquid Glass + Controles de ventana */}
         <header
           data-tauri-drag-region
-          className="flex items-center justify-between pt-0.5 pb-1 cursor-grab active:cursor-grabbing select-none"
+          className="flex shrink-0 items-center justify-between gap-2 pt-0.5 pb-0.5 select-none"
         >
-          <div className="flex items-center gap-2" data-tauri-drag-region>
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2 shrink-0" data-tauri-drag-region>
+            <CadenceLogo size={24} />
+            <span className="hidden sm:inline text-xs font-bold tracking-wider uppercase text-white/90">
+              Cadence
+            </span>
+            {radioEnabled && (
               <span
-                className={cn(
-                  "size-2 rounded-full transition-all duration-300",
-                  isPlaying
-                    ? "bg-teal-400 shadow-[0_0_8px_#2dd4bf] animate-pulse"
-                    : "bg-white/25",
-                )}
-              />
-              <span className="text-xs font-semibold tracking-wider uppercase text-foreground/85">
-                Cadence
-              </span>
-            </div>
-            {isLooping && (
-              <span className="liquid-pill px-2 py-0.5 text-[11px] font-medium text-teal-300">
-                Loop
+                className="hidden lg:inline-flex items-center gap-1 rounded-full bg-[#00f5dc]/15 border border-[#00f5dc]/35 px-2 py-0.5 text-[11px] font-medium text-[#00f5dc]"
+                title="Radio Infinita activa"
+              >
+                <Radio className="size-3" />
+                Radio
               </span>
             )}
+          </div>
 
-            {/* Acceso rápido a Command Palette */}
+          {/* Buscador integrado Tier-1 en barra superior */}
+          <div className="relative flex flex-1 max-w-lg items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-white/60" />
+              <Input
+                ref={searchInputRef}
+                value={query}
+                onChange={(e) => {
+                  searchOwner.current.invalidate();
+                  setQuery(e.currentTarget.value);
+                }}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Buscar canción o pegar enlace…"
+                autoComplete="off"
+                className={cn(
+                  "h-9 pl-8 rounded-full liquid-glass-chrome border-white/15 focus-visible:border-[#00f5dc]/60 focus-visible:ring-2 focus-visible:ring-[#00f5dc]/25 text-xs transition-all placeholder:text-white/60",
+                  isYoutubeUrl || isLocalAudioPath ? "pr-24" : "pr-8",
+                )}
+              />
+              {isYoutubeUrl && (
+                <div className="absolute right-8 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#00f5dc]/20 border border-[#00f5dc]/35 text-[11px] text-[#00f5dc] pointer-events-none select-none">
+                  <Link2 className="size-3" />
+                  <span>Enlace</span>
+                </div>
+              )}
+              {isLocalAudioPath && (
+                <div className="absolute right-8 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-400/30 text-[11px] text-emerald-300 pointer-events-none select-none">
+                  <Headphones className="size-3" />
+                  <span>Local</span>
+                </div>
+              )}
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    searchOwner.current.invalidate();
+                    setQuery("");
+                    setResults([]);
+                    setResultsQuery("");
+                    setSelectedIndex(null);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-white/60 hover:text-white transition-colors cursor-pointer"
+                  aria-label="Limpiar búsqueda"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+            <GlassButton
+              type="button"
+              size="md"
+              aria-label="Buscar"
+              onClick={() => runSearch(query)}
+              disabled={isSearching}
+              className="rounded-full shrink-0"
+            >
+              {isSearching ? (
+                <Loader2 className="size-3.5 animate-spin text-[#00f5dc]" />
+              ) : (
+                <Search className="size-3.5 text-white/85" />
+              )}
+            </GlassButton>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <div className="hidden lg:flex">
+              <FocusWidget
+                focusState={focusState}
+                isActive={isFocusView}
+                onOpen={() => setIsFocusView(true)}
+                onStart={handleStartFocus}
+                onPause={handlePauseFocus}
+              />
+            </div>
+
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/5 hover:bg-white/10 active:scale-95 border border-white/10 text-[11px] font-medium text-white/75 hover:text-white transition-all cursor-pointer"
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-[11px] font-medium text-white/80 hover:text-white transition-all cursor-pointer"
               title={IS_MAC ? "Abrir comandos (⌘K)" : "Abrir comandos (Ctrl+K)"}
             >
-              <Sparkles className="size-3 text-teal-300" />
-              <span className="hidden sm:inline">Comandos</span>
-              <kbd className="hidden min-[460px]:inline text-[11px] font-mono text-white/80 border border-white/20 rounded px-1">{IS_MAC ? "⌘K" : "Ctrl+K"}</kbd>
+              <Sparkles className="size-3 text-[#00f5dc]" />
+              <kbd className="text-[11px] font-mono text-white/80">
+                {IS_MAC ? "⌘K" : "Ctrl+K"}
+              </kbd>
             </button>
-          </div>
 
-          <FocusWidget
-            focusState={focusState}
-            isActive={isFocusView}
-            onOpen={() => setIsFocusView(true)}
-            onStart={handleStartFocus}
-            onPause={handlePauseFocus}
-          />
+            <GlassButton
+              variant="ghost"
+              size="sm"
+              aria-label={lowPowerMode ? "Activar efectos completos" : "Activar modo ligero"}
+              aria-pressed={lowPowerMode}
+              title={lowPowerMode ? "Modo ligero activo (clic para efectos completos)" : "Modo ligero (reduce blur y animaciones)"}
+              onClick={() => setLowPowerMode((v) => !v)}
+              className={cn(
+                lowPowerMode && "bg-amber-400/20 text-amber-300 border-amber-400/40",
+              )}
+            >
+              <Zap className="size-3" />
+            </GlassButton>
 
-          <div className="flex items-center gap-1 shrink-0">
             <GlassButton
               variant="ghost"
               size="sm"
@@ -999,155 +1241,272 @@ function App() {
           </div>
         </header>
 
-        {isFocusView ? (
-          focusState ? (
-            <FocusStudio
-              focusState={focusState}
-              currentTrack={playerState?.current ?? null}
-              isPlaying={isPlaying}
-              onStart={handleStartFocus}
-              onPause={handlePauseFocus}
-              onReset={handleResetFocus}
-              onSkip={handleSkipFocus}
-              onSelectDuration={handleSelectFocusDuration}
-              onToggleAutoPause={handleToggleAutoPause}
-              onOpenLibrary={() => setIsFocusView(false)}
-              onClose={() => setIsFocusView(false)}
-            />
-          ) : (
-            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 rounded-[22px] border border-white/10 bg-white/[0.02] text-center">
-              <Loader2 className="size-5 animate-spin text-teal-300" />
-              <p className="text-xs text-white/70">Preparando Focus Studio…</p>
+        {/* Banners globales de error / reconexión */}
+        {error && (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 rounded-xl bg-rose-500/15 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-200"
+            role="alert"
+          >
+            <span className="flex-1 min-w-0 break-words">{error}</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {retrySearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery(retrySearchQuery);
+                    runSearch(retrySearchQuery);
+                  }}
+                  className="rounded-md bg-rose-400/20 hover:bg-rose-400/30 border border-rose-300/30 px-2 py-0.5 text-[11px] font-semibold text-rose-100 transition-colors cursor-pointer"
+                >
+                  Reintentar
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-200/80 hover:text-white p-0.5 transition-colors cursor-pointer"
+                aria-label="Cerrar mensaje de error"
+              >
+                <X className="size-3.5" />
+              </button>
             </div>
-          )
+          </div>
+        )}
+
+        {playerState?.connected === false && (
+          <div
+            className="flex shrink-0 items-center gap-2 rounded-xl bg-amber-400/15 border border-amber-400/30 px-3 py-1.5 text-xs text-amber-200"
+            role="status"
+            aria-live="polite"
+          >
+            <Loader2 className="size-3.5 shrink-0 animate-spin" />
+            <span className="flex-1">
+              Reconectando con el reproductor… la reproducción se reanudará sola.
+            </span>
+          </div>
+        )}
+
+        {/* Cuerpo Principal: Rail izquierdo (desktop >= 768px) + Contenido + Split Panel derecho */}
+        {isFocusView ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {focusState ? (
+              <FocusStudio
+                focusState={focusState}
+                currentTrack={playerState?.current ?? null}
+                isPlaying={isPlaying}
+                onStart={handleStartFocus}
+                onPause={handlePauseFocus}
+                onReset={handleResetFocus}
+                onSkip={handleSkipFocus}
+                onSelectDuration={handleSelectFocusDuration}
+                onToggleAutoPause={handleToggleAutoPause}
+                onOpenLibrary={() => setIsFocusView(false)}
+                onClose={() => setIsFocusView(false)}
+              />
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 rounded-[22px] border border-white/10 bg-white/[0.02] text-center">
+                <Loader2 className="size-5 animate-spin text-[#00f5dc]" />
+                <p className="text-xs text-white/70">Preparando Focus Studio…</p>
+              </div>
+            )}
+          </div>
         ) : (
-          /* Layout Principal: Modo Compacto (< 768px) o Split View Apple Music (>= 768px) */
-          <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-3.5 overflow-hidden">
-            {/* Columna Biblioteca / Búsqueda (Visible en modo ancho o cuando las letras no están activas) */}
-            {(!isLyricsOpen || isWide) && (
-              <div className={cn(
-                "flex flex-col min-h-0 gap-3 overflow-hidden transition-all duration-300",
-                isWide && isLyricsOpen ? "flex-1 md:w-[54%] lg:w-[56%]" : "flex-1 w-full"
-              )}>
-                {/* Buscador de vidrio líquido */}
-                <div className="relative flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-white/60" />
-                    <Input
-                      ref={searchInputRef}
-                      value={query}
-                      onChange={(e) => {
-                        searchOwner.current.invalidate();
-                        setQuery(e.currentTarget.value);
+          <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">
+            {/* Rail Lateral Liquid Glass en escritorio (>= 768px) */}
+            {isWide && (
+              <aside
+                aria-label="Navegación principal"
+                className="liquid-glass-chrome hidden md:flex w-[212px] shrink-0 flex-col justify-between gap-3 rounded-2xl p-3 overflow-y-auto no-scrollbar"
+              >
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-col gap-1">
+                    <span className="px-2 text-[11px] font-semibold uppercase tracking-wider text-white/60">
+                      Descubrir
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSearchView();
+                        setMainTab("explore");
                       }}
-                      onKeyDown={handleSearchKeyDown}
-                      placeholder="Buscar canción o pegar enlace…"
-                      autoComplete="off"
                       className={cn(
-                        "h-10 pl-9 rounded-xl bg-white/[0.06] backdrop-blur-md border-white/10 hover:border-white/20 focus-visible:border-teal-400/50 focus-visible:ring-2 focus-visible:ring-teal-400/20 text-xs transition-all placeholder:text-white/60",
-                        isYoutubeUrl || isLocalAudioPath ? "pr-24" : "pr-9",
+                        "flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all cursor-pointer",
+                        mainTab === "explore" && !hasActiveSearch
+                          ? "bg-[#00f5dc]/18 text-[#00f5dc] border border-[#00f5dc]/35"
+                          : "text-white/80 hover:bg-white/[0.07] hover:text-white border border-transparent",
                       )}
-                    />
-                    {isYoutubeUrl && (
-                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-teal-400/20 border border-teal-400/30 text-[11px] text-teal-300 pointer-events-none select-none">
-                        <Link2 className="size-3" />
-                        <span>Enlace</span>
-                      </div>
-                    )}
-                    {isLocalAudioPath && (
-                      <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-400/20 border border-emerald-400/30 text-[11px] text-emerald-300 pointer-events-none select-none">
-                        <Headphones className="size-3" />
-                        <span>Local</span>
-                      </div>
-                    )}
-                    {query.length > 0 && (
+                    >
+                      <Compass className="size-4" />
+                      <span>Explorar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSearchView();
+                        setMainTab("library");
+                      }}
+                      className={cn(
+                        "flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all cursor-pointer",
+                        mainTab === "library" && !hasActiveSearch
+                          ? "bg-[#00f5dc]/18 text-[#00f5dc] border border-[#00f5dc]/35"
+                          : "text-white/80 hover:bg-white/[0.07] hover:text-white border border-transparent",
+                      )}
+                    >
+                      <Library className="size-4" />
+                      <span>Mi Música</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsFocusView(true)}
+                      className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-xs font-semibold text-white/80 hover:bg-white/[0.07] hover:text-white border border-transparent transition-all cursor-pointer"
+                    >
+                      <Timer className="size-4 text-amber-300" />
+                      <span>Focus Studio</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <span className="px-2 text-[11px] font-semibold uppercase tracking-wider text-white/60">
+                      Biblioteca
+                    </span>
+                    {([
+                      ["favorites", "Favoritas", favorites.length, Heart],
+                      ["playlists", "Playlists", playlists.length, ListMusic],
+                      ["recent", "Recientes", recentTracksMemo.length, Headphones],
+                      ["queue", "Cola", queue.length, Radio],
+                    ] as const).map(([sub, label, count, Icon]) => (
                       <button
+                        key={sub}
                         type="button"
                         onClick={() => {
-                          searchOwner.current.invalidate();
-                          setQuery("");
-                          setResults([]);
-                          setResultsQuery("");
-                          setSelectedIndex(null);
-                          searchInputRef.current?.focus();
+                          clearSearchView();
+                          setMainTab("library");
+                          setLibrarySubTab(sub);
                         }}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-white/60 hover:text-white transition-colors"
-                        aria-label="Limpiar búsqueda"
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-xs transition-all cursor-pointer",
+                          mainTab === "library" && librarySubTab === sub && !hasActiveSearch
+                            ? "bg-white/10 text-white font-semibold"
+                            : "text-white/75 hover:bg-white/[0.06] hover:text-white",
+                        )}
                       >
-                        <X className="size-3.5" />
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Icon className="size-3.5 shrink-0 text-[#00f5dc]/85" />
+                          <span className="truncate">{label}</span>
+                        </span>
+                        <span className="text-[11px] tabular-nums text-white/60">
+                          {count}
+                        </span>
                       </button>
-                    )}
+                    ))}
                   </div>
-                  <GlassButton
-                    type="button"
-                    size="md"
-                    aria-label="Buscar"
-                    onClick={() => runSearch(query)}
-                    disabled={isSearching}
-                  >
-                    {isSearching ? (
-                      <Loader2 className="size-4 animate-spin text-teal-300" />
-                    ) : (
-                      <Search className="size-4 text-white/80" />
-                    )}
-                  </GlassButton>
                 </div>
 
-                {error && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-rose-500/15 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-200" role="alert">
-                    <span className="flex-1 min-w-0 break-words">{error}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {retrySearchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQuery(retrySearchQuery);
-                            runSearch(retrySearchQuery);
-                          }}
-                          className="rounded-md bg-rose-400/20 hover:bg-rose-400/30 border border-rose-300/30 px-2 py-0.5 text-[11px] font-semibold text-rose-100 transition-colors cursor-pointer"
-                        >
-                          Reintentar
-                        </button>
+                {/* Tarjeta compacta de estado / Pulso */}
+                <div className="glass-row rounded-xl p-2.5 flex flex-col gap-1.5">
+                  <span className="text-[11px] font-semibold text-[#00f5dc]">
+                    Tu Pulso Musical
+                  </span>
+                  <p className="truncate text-xs font-medium text-white">
+                    {pulse.topArtist || "Listo para sonar"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleToggleRadio}
+                    className={cn(
+                      "mt-0.5 flex items-center justify-between rounded-lg px-2 py-1 text-[11px] font-medium border transition-colors cursor-pointer",
+                      radioEnabled
+                        ? "border-[#00f5dc]/40 bg-[#00f5dc]/15 text-[#00f5dc]"
+                        : "border-white/10 bg-white/[0.04] text-white/70 hover:text-white",
+                    )}
+                  >
+                    <span>Radio Infinita</span>
+                    <span>{radioEnabled ? "ON" : "OFF"}</span>
+                  </button>
+                </div>
+              </aside>
+            )}
+
+            {/* Columna Central (Explorar / Mi Música / Búsqueda / Panel compacto) */}
+            {(isWide || (!isLyricsOpen && !isQueueOpen)) && (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {localMatches.length > 0 && (hasActiveSearch || query.trim().length >= 2) && (
+                  <div
+                    aria-label="Resultados locales instantáneos"
+                    className="mb-2.5 flex shrink-0 flex-col gap-1.5 rounded-2xl border border-[#00f5dc]/20 bg-[#00f5dc]/[0.05] p-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#00f5dc]">
+                        <Zap className="size-3" />
+                        <span>En tu biblioteca · 0 ms</span>
+                      </span>
+                      {!hasActiveSearch && (
+                        <span className="text-[11px] text-white/65">
+                          Pulsa Enter para buscar en YouTube
+                        </span>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => setError(null)}
-                        className="text-rose-200/80 hover:text-white p-0.5 transition-colors cursor-pointer"
-                        aria-label="Cerrar mensaje de error"
-                      >
-                        <X className="size-3.5" />
-                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {localMatches.map(({ track, sourceLabel }) => {
+                        const active = playerState?.current?.id === track.id;
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            onClick={() => playTrack(track)}
+                            title={`${track.title} (${sourceLabel})`}
+                            className={cn(
+                              "flex max-w-full sm:max-w-[260px] items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-all cursor-pointer",
+                              active ? "glass-row-active" : "glass-row",
+                            )}
+                          >
+                            <div className="size-7 shrink-0 overflow-hidden rounded-md bg-white/10">
+                              {track.thumbnail_url ? (
+                                <img src={track.thumbnail_url} alt="" className="size-full object-cover" />
+                              ) : (
+                                <div className="size-full flex items-center justify-center">
+                                  <Headphones className="size-3.5 text-[#00f5dc]" />
+                                </div>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-white">{track.title}</p>
+                              <p className="truncate text-[11px] text-white/65">{sourceLabel}</p>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
+                {hasActiveSearch ? (
+                  <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+                    <div className="flex items-center justify-between gap-2 px-1 shrink-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={clearSearchView}
+                          className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white/12 cursor-pointer shrink-0"
+                        >
+                          <ArrowLeft className="size-3" />
+                          <span>Volver</span>
+                        </button>
+                        <span className="truncate text-xs font-semibold text-white/85">
+                          {resultsQuery ? `Resultados: "${resultsQuery}"` : "Buscando…"}
+                        </span>
+                      </div>
+                      {results.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handlePlayTrackList(results, 0)}
+                          className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-black hover:bg-white/90 active:scale-95 transition-all cursor-pointer shrink-0"
+                        >
+                          <Play className="size-3 fill-black" />
+                          <span>Reproducir todos</span>
+                        </button>
+                      )}
+                    </div>
 
-                {playerState?.connected === false && (
-                  <div
-                    className="flex items-center gap-2 rounded-lg bg-amber-400/15 border border-amber-400/30 px-3 py-1.5 text-xs text-amber-200"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                    <span className="flex-1">
-                      Reconectando con el reproductor… la reproducción se reanudará sola.
-                    </span>
-                  </div>
-                )}
-
-                {isQueueOpen ? (
-                  <QueuePanel
-                    queue={queue}
-                    currentTrackId={playerState?.current?.id}
-                    onPlayItem={handlePlayQueueItem}
-                    onRemoveItem={handleRemoveFromQueue}
-                    onClearQueue={handleClearQueue}
-                    onClose={() => setIsQueueOpen(false)}
-                    radioEnabled={playerState?.radio_enabled ?? false}
-                    onToggleRadio={handleToggleRadio}
-                  />
-                ) : (
-                  <>
-                    {/* Skeleton Shimmer mientras busca sin resultados previos */}
                     {isSearching && results.length === 0 && (
                       <div
                         className="flex min-h-0 flex-1 flex-col gap-1.5 pr-1 animate-in fade-in duration-150"
@@ -1156,26 +1515,24 @@ function App() {
                         {Array.from({ length: 5 }).map((_, idx) => (
                           <div
                             key={idx}
-                            className="flex w-full items-center gap-3 rounded-xl p-2 bg-white/[0.03] border border-white/[0.06] animate-pulse"
+                            className="flex w-full items-center gap-3 rounded-[14px] p-2 bg-white/[0.04] border border-white/[0.08] animate-pulse"
                             style={{ animationDelay: `${idx * 75}ms` }}
                           >
-                            <div className="size-10 shrink-0 rounded-lg bg-white/10" />
+                            <div className="size-11 shrink-0 rounded-[10px] bg-white/10" />
                             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                               <div className="h-3 w-3/4 rounded-md bg-white/10" />
                               <div className="h-2.5 w-2/5 rounded-md bg-white/[0.06]" />
                             </div>
-                            <div className="h-2.5 w-8 shrink-0 rounded-md bg-white/[0.06]" />
                           </div>
                         ))}
                       </div>
                     )}
 
-                    {/* Resultados de Búsqueda */}
                     {results.length > 0 && (
-                      <div className="flex min-h-0 flex-1 flex-col gap-2">
+                      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
                         {isSearching && (
                           <div
-                            className="flex items-center gap-2 px-1 text-xs text-teal-300"
+                            className="flex items-center gap-2 px-1 text-xs text-[#00f5dc]"
                             role="status"
                             aria-live="polite"
                           >
@@ -1189,199 +1546,29 @@ function App() {
                             isSearching && "opacity-50 pointer-events-none",
                           )}
                         >
-                          <ol className="flex flex-col gap-1.5 pb-32">
-                            {searchResults.map((track, index) => {
-                              const isCurrentItemLoading = loadingTrackId === track.id;
-                              const isCurrentTrackPlaying = playerState?.current?.id === track.id;
-
-                              return (
-                                <SearchResultItem
-                                  key={track.id}
-                                  track={track}
-                                  isSelected={index === selectedIndex}
-                                  isPlaying={isCurrentTrackPlaying}
-                                  isLoading={isCurrentItemLoading}
-                                  index={index}
-                                  onPlay={playTrack}
-                                  onAddToQueue={handleAddToQueue}
-                                  isFavorite={favoriteIds.has(track.id)}
-                                  onToggleFavorite={handleToggleFavorite}
-                                  onHover={setSelectedIndex}
-                                />
-                              );
-                            })}
-                          </ol>
-                        </ScrollArea>
-
-                        <footer className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-white/70">
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              ↑↓
-                            </kbd>
-                            Navegar
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              Enter
-                            </kbd>
-                            Reproducir
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              Espacio
-                            </kbd>
-                            Play/Pausa
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              N / P
-                            </kbd>
-                            Sig/Ant
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              Q
-                            </kbd>
-                            Cola
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[11px] text-white/80">
-                              Esc
-                            </kbd>
-                            Limpiar
-                          </span>
-                        </footer>
-                      </div>
-                    )}
-
-                    {/* Album Hero banner estilo Apple Music cuando hay pista activa y no hay búsqueda */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && playerState?.current && (
-                      <AlbumHero
-                        currentTrack={playerState.current}
-                        isPlaying={isPlaying}
-                        isLooping={isLooping}
-                        isLyricsOpen={isLyricsOpen}
-                        palette={albumPalette}
-                        currentLyric={currentHeroLyric}
-                        onTogglePlayback={handleTogglePlayback}
-                        onToggleLoop={handleToggleLoop}
-                        onToggleLyrics={handleToggleLyrics}
-                        onOpenImmersive={() => setIsImmersiveOpen(true)}
-                        isFavorite={favoriteIds.has(playerState.current.id)}
-                        onToggleFavorite={handleToggleFavorite}
-                      />
-                    )}
-
-                    {/* Continuar la última sesión (no se reproduce sola al abrir) */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && lastSession && (
-                      <div className="flex shrink-0 items-center gap-3 rounded-2xl border border-teal-400/25 bg-teal-400/[0.06] p-2.5 animate-in fade-in duration-200">
-                        <div className="relative size-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-white/5 flex items-center justify-center">
-                          {lastSession.track.thumbnail_url ? (
-                            <img src={lastSession.track.thumbnail_url} alt="" className="size-full object-cover" />
-                          ) : (
-                            <History className="size-4 text-teal-300" />
-                          )}
-                        </div>
-                        <div className="flex min-w-0 flex-1 flex-col">
-                          <span className="text-[11px] font-medium text-teal-300">Última sesión</span>
-                          <span className="truncate text-xs font-medium text-white/90" title={lastSession.track.title}>
-                            {lastSession.track.title}
-                          </span>
-                          {lastSession.position_seconds >= 5 && (
-                            <span className="text-[11px] text-white/65">
-                              en {formatDuration(lastSession.position_seconds)}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleResumeSession}
-                          disabled={loadingTrackId !== null}
-                          className="shrink-0 rounded-full bg-white px-3 py-1.5 text-xs font-semibold text-black transition-all hover:bg-white/90 active:scale-95 disabled:opacity-60 cursor-pointer"
-                        >
-                          Continuar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLastSession(null)}
-                          aria-label="Descartar la última sesión"
-                          className="shrink-0 rounded-full p-1 text-white/60 hover:text-white transition-colors cursor-pointer"
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Historial Reciente (cuando no hay búsqueda activa) */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && (recentTracksMemo.length > 0 || favorites.length > 0) && (
-                      <div className="flex min-h-0 flex-1 flex-col gap-2">
-                        <div className="flex items-center justify-between px-1">
-                          <div role="tablist" aria-label="Biblioteca" className="flex items-center gap-1">
-                            {([
-                              ["recent", "Recientes", Clock, "text-teal-400"],
-                              ["favorites", `Favoritos${favorites.length ? ` (${favorites.length})` : ""}`, Heart, "text-rose-400"],
-                            ] as const).map(([tab, label, Icon, iconColor]) => (
-                              <button
-                                key={tab}
-                                type="button"
-                                role="tab"
-                                aria-selected={libraryTab === tab}
-                                onClick={() => setHomeTab(tab)}
-                                className={cn(
-                                  "flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
-                                  libraryTab === tab
-                                    ? "bg-white/10 text-white"
-                                    : "text-white/65 hover:text-white",
-                                )}
-                              >
-                                <Icon className={cn("size-3.5", iconColor)} />
-                                {label}
-                              </button>
+                          <ol className="flex flex-col gap-1.5 pb-6">
+                            {searchResults.map((track, index) => (
+                              <SearchResultItem
+                                key={track.id}
+                                track={track}
+                                isSelected={index === selectedIndex}
+                                isPlaying={playerState?.current?.id === track.id}
+                                isLoading={loadingTrackId === track.id}
+                                index={index}
+                                onPlay={playTrack}
+                                onAddToQueue={handleAddToQueue}
+                                isFavorite={favoriteIds.has(track.id)}
+                                onToggleFavorite={handleToggleFavorite}
+                                playlists={playlists}
+                                onAddToPlaylist={handleAddTrackToPlaylist}
+                                onHover={setSelectedIndex}
+                              />
                             ))}
-                          </div>
-                          {libraryTab === "recent" && recentTracksMemo.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={clearRecent}
-                              className="text-[11px] text-white/70 hover:text-white transition-colors cursor-pointer"
-                            >
-                              Limpiar
-                            </button>
-                          )}
-                        </div>
-                        {libraryList.length === 0 ? (
-                          <p className="px-2 pt-6 text-center text-[11px] text-white/65">
-                            {libraryTab === "favorites"
-                              ? "Pulsa el corazón de una canción para guardarla aquí."
-                              : "Aún no has escuchado nada."}
-                          </p>
-                        ) : (
-                        <ScrollArea className="min-h-0 flex-1 pr-1">
-                          <ol className="flex flex-col gap-1.5 pb-32">
-                            {libraryList.map((track) => {
-                              const isCurrentItemLoading = loadingTrackId === track.id;
-                              const isCurrentTrackPlaying = playerState?.current?.id === track.id;
-
-                              return (
-                                <RecentTrackItem
-                                  key={track.id}
-                                  track={track}
-                                  isPlaying={isCurrentTrackPlaying}
-                                  isLoading={isCurrentItemLoading}
-                                  onPlay={playTrack}
-                                  onAddToQueue={handleAddToQueue}
-                                  isFavorite={favoriteIds.has(track.id)}
-                                  onToggleFavorite={handleToggleFavorite}
-                                />
-                              );
-                            })}
                           </ol>
                         </ScrollArea>
-                        )}
                       </div>
                     )}
 
-                    {/* Sin resultados de búsqueda */}
                     {!isSearching && resultsQuery !== "" && results.length === 0 && (
                       <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center p-6 select-none">
                         <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-white/60 shadow-md">
@@ -1395,52 +1582,100 @@ function App() {
                         </div>
                       </div>
                     )}
-
-                    {/* Pantalla vacía inicial accionable cuando no hay nada en reproducción ni historial */}
-                    {!isSearching && results.length === 0 && resultsQuery === "" && !playerState?.current && recentTracksMemo.length === 0 && favorites.length === 0 && (
-                      <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center px-4 py-6 select-none">
-                        <div className="size-12 rounded-2xl liquid-pill flex items-center justify-center text-teal-300 shadow-lg">
-                          <Headphones className="size-6" />
-                        </div>
-                        <div className="flex flex-col gap-1.5">
-                          <h1 className="text-sm font-semibold text-white">
-                            ¿Qué quieres escuchar hoy?
-                          </h1>
-                          <p className="text-xs text-white/70 max-w-[270px] leading-relaxed">
-                            Escribe un artista o pega un enlace de YouTube y pulsa{" "}
-                            <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-white/85 border border-white/15">
-                              Enter
-                            </kbd>
-                          </p>
-                        </div>
-                        <div className="flex max-w-[320px] flex-wrap items-center justify-center gap-2">
-                          {STARTER_CHIPS.map((chip) => (
-                            <button
-                              key={chip.id}
-                              type="button"
-                              onClick={() => {
-                                setQuery(chip.query);
-                                runSearch(chip.query);
-                              }}
-                              className="min-h-8 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-white/90 transition-colors hover:border-teal-400/40 hover:bg-teal-400/15 hover:text-teal-200 cursor-pointer"
-                            >
-                              {chip.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </>
+                  </div>
+                ) : mainTab === "library" ? (
+                  <ScrollArea className="min-h-0 flex-1 pr-1">
+                    <LibraryView
+                      activeSubTab={librarySubTab}
+                      onChangeSubTab={setLibrarySubTab}
+                      favorites={favorites}
+                      playlists={playlists}
+                      recentTracks={recentTracksMemo}
+                      queue={queue}
+                      currentTrackId={playerState?.current?.id}
+                      loadingTrackId={loadingTrackId}
+                      favoriteIds={favoriteIds}
+                      radioEnabled={radioEnabled}
+                      shuffleEnabled={shuffleEnabled}
+                      onPlayTrack={playTrack}
+                      onPlayTrackList={handlePlayTrackList}
+                      onAddToQueue={handleAddToQueue}
+                      onToggleFavorite={handleToggleFavorite}
+                      onClearRecent={clearRecent}
+                      onCreatePlaylist={handleCreatePlaylist}
+                      onDeletePlaylist={handleDeletePlaylist}
+                      onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                      onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+                      onPlayQueueItem={handlePlayQueueItem}
+                      onRemoveQueueItem={handleRemoveFromQueue}
+                      onMoveQueueItem={handleMoveQueueItem}
+                      onClearQueue={handleClearQueue}
+                      onToggleRadio={handleToggleRadio}
+                      onToggleShuffle={handleToggleShuffle}
+                    />
+                  </ScrollArea>
+                ) : (
+                  <ScrollArea className="min-h-0 flex-1 pr-1">
+                    <ExploreView
+                      currentTrack={playerState?.current ?? null}
+                      isPlaying={isPlaying}
+                      isLyricsOpen={isLyricsOpen}
+                      radioEnabled={radioEnabled}
+                      palette={albumPalette}
+                      currentLyric={currentHeroLyric}
+                      lastSession={lastSession}
+                      recentTracks={recentTracksMemo}
+                      favoriteIds={favoriteIds}
+                      loadingTrackId={loadingTrackId}
+                      isFavorite={
+                        !!playerState?.current && favoriteIds.has(playerState.current.id)
+                      }
+                      onQuickSearch={handleQuickSearch}
+                      onPlayTrack={playTrack}
+                      onPlayTrackList={handlePlayTrackList}
+                      onTogglePlayback={handleTogglePlayback}
+                      onToggleLyrics={handleToggleLyrics}
+                      onOpenImmersive={() => setIsImmersiveOpen(true)}
+                      onToggleFavorite={handleToggleFavorite}
+                      onResumeSession={handleResumeSession}
+                      onDismissSession={() => setLastSession(null)}
+                    />
+                  </ScrollArea>
                 )}
               </div>
             )}
 
-            {/* Columna Derecha / Split View de Letras (Visible cuando las letras estén activas) */}
-            {isLyricsOpen && (
-              <div className={cn(
-                "min-h-0 flex flex-col transition-all duration-300",
-                isWide ? "flex-1 md:w-[46%] lg:w-[44%] animate-in fade-in slide-in-from-right-4 duration-300" : "flex-1 w-full"
-              )}>
+            {/* Panel derecho dividido en Desktop o Pantalla completa en compacto: Cola / Letras */}
+            {isQueueOpen && (
+              <div
+                className={cn(
+                  "liquid-glass-chrome min-h-0 flex flex-col rounded-2xl p-3 overflow-hidden",
+                  isWide ? "w-[330px] lg:w-[370px] shrink-0" : "flex-1 w-full",
+                )}
+              >
+                <QueuePanel
+                  queue={queue}
+                  currentTrackId={playerState?.current?.id}
+                  onPlayItem={handlePlayQueueItem}
+                  onRemoveItem={handleRemoveFromQueue}
+                  onMoveItem={handleMoveQueueItem}
+                  onClearQueue={handleClearQueue}
+                  onClose={() => setIsQueueOpen(false)}
+                  radioEnabled={radioEnabled}
+                  onToggleRadio={handleToggleRadio}
+                  shuffleEnabled={shuffleEnabled}
+                  onToggleShuffle={handleToggleShuffle}
+                />
+              </div>
+            )}
+
+            {isLyricsOpen && !isQueueOpen && (
+              <div
+                className={cn(
+                  "min-h-0 flex flex-col overflow-hidden",
+                  isWide ? "w-[340px] lg:w-[390px] shrink-0" : "flex-1 w-full",
+                )}
+              >
                 <LyricsPanel
                   currentTrack={playerState?.current ?? null}
                   lyricsDoc={lyricsDoc}
@@ -1456,69 +1691,125 @@ function App() {
           </div>
         )}
 
-        {/* Dock Flotante de Música: Superpuesto e isla de vidrio sobre las canciones */}
-        {isFocusView ? (
-          <FocusNowPlayingDock
-            playerState={playerState}
-            isTrackLoading={isTrackLoading}
-            isPlaying={isPlaying}
-            onTogglePlayback={handleTogglePlayback}
-            onNext={handleNext}
-            onOpenLibrary={() => setIsFocusView(false)}
-          />
-        ) : (isLyricsOpen && !isWide) ? (
-          <div className="pointer-events-none absolute bottom-3.5 inset-x-0 z-30 flex justify-center px-3 sm:px-4">
-            <div className="pointer-events-auto w-full max-w-lg transition-all duration-300">
-              <NowPlayingMiniDock
+        {/* Stack inferior flotante: Reproductor + Navegación móvil compacta (<768px) */}
+        <div className="shrink-0 z-30 flex flex-col gap-2 pt-0.5">
+          {isFocusView ? (
+            <FocusNowPlayingDock
+              playerState={playerState}
+              isTrackLoading={isTrackLoading}
+              isPlaying={isPlaying}
+              onTogglePlayback={handleTogglePlayback}
+              onNext={handleNext}
+              onOpenLibrary={() => setIsFocusView(false)}
+            />
+          ) : isLyricsOpen && !isWide ? (
+            <NowPlayingMiniDock
+              playerState={playerState}
+              isTrackLoading={isTrackLoading}
+              isPlaying={isPlaying}
+              dragPosition={dragPosition}
+              onTogglePlayback={handleTogglePlayback}
+              onPrevious={handlePrevious}
+              onNext={handleNext}
+              onSeekPreview={setDragPosition}
+              onSeekCommit={handleSeekCommit}
+              onCloseLyrics={() => setIsLyricsOpen(false)}
+              onOpenImmersive={() => setIsImmersiveOpen(true)}
+            />
+          ) : (
+            (isTrackLoading || playerState?.current) && (
+              <NowPlaying
                 playerState={playerState}
+                lyricsDoc={lyricsDoc}
                 isTrackLoading={isTrackLoading}
                 isPlaying={isPlaying}
+                isLooping={isLooping}
+                radioEnabled={radioEnabled}
+                shuffleEnabled={shuffleEnabled}
+                isFavorite={!!playerState?.current && favoriteIds.has(playerState.current.id)}
                 dragPosition={dragPosition}
+                sleepTimer={sleepTimer}
+                onSetSleepTimer={setSleepTimer}
                 onTogglePlayback={handleTogglePlayback}
-                onPrevious={handlePrevious}
+                onToggleLoop={handleToggleLoop}
+                onToggleRadio={handleToggleRadio}
+                onToggleShuffle={handleToggleShuffle}
+                onToggleFavorite={handleToggleFavorite}
+                onStop={handleStop}
                 onNext={handleNext}
+                onPrevious={handlePrevious}
+                onToggleQueue={handleToggleQueue}
+                isQueueOpen={isQueueOpen}
+                queueCount={queue.length}
+                onToggleLyrics={handleToggleLyrics}
+                isLyricsOpen={isLyricsOpen}
                 onSeekPreview={setDragPosition}
                 onSeekCommit={handleSeekCommit}
-                onCloseLyrics={() => setIsLyricsOpen(false)}
+                onVolumePreview={handleVolumePreview}
+                onVolumeCommit={handleVolumeCommit}
+                onToggleMute={handleToggleMute}
+                volume={volume}
+                liveLyric={currentHeroLyric}
+                onSelectPreset={handleSelectPreset}
+                onCycleSpeed={handleCycleSpeed}
                 onOpenImmersive={() => setIsImmersiveOpen(true)}
               />
-            </div>
-          </div>
-        ) : (
-          (isTrackLoading || playerState?.current) && (
-            <div className="pointer-events-none absolute bottom-3.5 inset-x-0 z-30 flex justify-center px-3 sm:px-4">
-              <div className="pointer-events-auto w-full max-w-2xl transition-all duration-300">
-                <NowPlaying
-                  playerState={playerState}
-                  isTrackLoading={isTrackLoading}
-                  isPlaying={isPlaying}
-                  isLooping={isLooping}
-                  dragPosition={dragPosition}
-                  onTogglePlayback={handleTogglePlayback}
-                  onToggleLoop={handleToggleLoop}
-                  onStop={handleStop}
-                  onNext={handleNext}
-                  onPrevious={handlePrevious}
-                  onToggleQueue={() => setIsQueueOpen((prev) => !prev)}
-                  isQueueOpen={isQueueOpen}
-                  queueCount={queue.length}
-                  onToggleLyrics={handleToggleLyrics}
-                  isLyricsOpen={isLyricsOpen}
-                  onSeekPreview={setDragPosition}
-                  onSeekCommit={handleSeekCommit}
-                  onVolumePreview={handleVolumePreview}
-                  onVolumeCommit={handleVolumeCommit}
-                  onToggleMute={handleToggleMute}
-                  volume={volume}
-                  liveLyric={currentHeroLyric}
-                  onSelectPreset={handleSelectPreset}
-                  onCycleSpeed={handleCycleSpeed}
-                  onOpenImmersive={() => setIsImmersiveOpen(true)}
-                />
-              </div>
-            </div>
-          )
-        )}
+            )
+          )}
+
+          {/* Barra inferior Liquid Glass 2-Tabs + Focus para ventana compacta (<768px) */}
+          {!isWide && !isFocusView && (
+            <nav
+              aria-label="Navegación compacta"
+              className="liquid-glass-chrome mx-auto flex w-full max-w-sm items-center justify-around rounded-full p-1"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  clearSearchView();
+                  setIsLyricsOpen(false);
+                  setIsQueueOpen(false);
+                  setMainTab("explore");
+                }}
+                className={cn(
+                  "flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-xs font-semibold transition-all cursor-pointer",
+                  mainTab === "explore" && !isLyricsOpen && !isQueueOpen
+                    ? "bg-[#00f5dc]/20 text-[#00f5dc]"
+                    : "text-white/75 hover:text-white",
+                )}
+              >
+                <Compass className="size-3.5" />
+                <span>Explorar</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearSearchView();
+                  setIsLyricsOpen(false);
+                  setIsQueueOpen(false);
+                  setMainTab("library");
+                }}
+                className={cn(
+                  "flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-xs font-semibold transition-all cursor-pointer",
+                  mainTab === "library" && !isLyricsOpen && !isQueueOpen
+                    ? "bg-[#00f5dc]/20 text-[#00f5dc]"
+                    : "text-white/75 hover:text-white",
+                )}
+              >
+                <Library className="size-3.5" />
+                <span>Mi Música</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsFocusView(true)}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-xs font-semibold text-white/75 hover:text-white transition-all cursor-pointer"
+              >
+                <Timer className="size-3.5 text-amber-300" />
+                <span>Focus</span>
+              </button>
+            </nav>
+          )}
+        </div>
       </GlassPanel>
 
       {/* Modo Inmersivo Teatro a Pantalla Completa estilo Apple Music */}
@@ -1530,10 +1821,16 @@ function App() {
           isLyricsLoading={isLyricsLoading}
           isPlaying={isPlaying}
           isLooping={isLooping}
+          radioEnabled={radioEnabled}
+          shuffleEnabled={shuffleEnabled}
+          isFavorite={!!playerState?.current && favoriteIds.has(playerState.current.id)}
           dragPosition={dragPosition}
           volume={volume}
           onTogglePlayback={handleTogglePlayback}
           onToggleLoop={handleToggleLoop}
+          onToggleRadio={handleToggleRadio}
+          onToggleShuffle={handleToggleShuffle}
+          onToggleFavorite={handleToggleFavorite}
           onPrevious={handlePrevious}
           onNext={handleNext}
           onSeekPreview={setDragPosition}
@@ -1564,8 +1861,12 @@ function App() {
         onToggleImmersive={() => setIsImmersiveOpen((prev) => !prev)}
         onToggleLyrics={handleToggleLyrics}
         isLyricsOpen={isLyricsOpen}
-        onToggleQueue={() => setIsQueueOpen((prev) => !prev)}
+        onToggleQueue={handleToggleQueue}
         onToggleRadio={handleToggleRadio}
+        onToggleShuffle={handleToggleShuffle}
+        onSetSleepMinutes={(mins) =>
+          setSleepTimer(mins === null ? SLEEP_TIMER_OFF : startMinutesSleepTimer(mins))
+        }
         onFocusSearch={() => {
           if (isFocusView) setIsFocusView(false);
           window.setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -1610,7 +1911,7 @@ function App() {
                   setIsTrayHintOpen(false);
                   getCurrentWindow().hide().catch(console.error);
                 }}
-                className="min-h-8 rounded-xl bg-teal-400 px-3 py-1.5 text-xs font-semibold text-[#022c22] hover:bg-teal-300 transition-colors cursor-pointer"
+                className="min-h-8 rounded-xl bg-[#00f5dc] px-3 py-1.5 text-xs font-semibold text-[#022c22] hover:bg-[#00f5dc]/90 transition-colors cursor-pointer"
               >
                 Entendido, ocultar
               </button>

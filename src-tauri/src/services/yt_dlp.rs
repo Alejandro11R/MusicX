@@ -12,6 +12,7 @@ use tokio::time::timeout;
 
 use crate::errors::CadenceError;
 use crate::models::search_result::SearchResult;
+use crate::services::innertube::InnerTubeClient;
 
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_YT_DLP: usize = 2;
@@ -50,7 +51,7 @@ fn entry_artist(entry: &YtDlpEntry) -> Option<String> {
 
 impl From<YtDlpEntry> for SearchResult {
     fn from(entry: YtDlpEntry) -> Self {
-        let thumbnail_url = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", entry.id);
+        let thumbnail_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.id);
         let artist = entry_artist(&entry);
         SearchResult {
             id: entry.id,
@@ -216,6 +217,7 @@ pub struct YtDlpService {
     search_cache: Arc<DashMap<String, CacheEntry<Vec<SearchResult>>>>,
     semaphore: Arc<Semaphore>,
     circuit_breaker: Arc<tokio::sync::Mutex<CircuitBreaker>>,
+    innertube: Arc<InnerTubeClient>,
 }
 
 /// Extrae el ID de video de YouTube si el input es una URL o ID válido.
@@ -276,11 +278,18 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     None
 }
 
-pub(super) fn is_youtube_video_id(id: &str) -> bool {
+pub(crate) fn is_youtube_video_id(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn innertube_enabled() -> bool {
+    !matches!(
+        std::env::var("CADENCE_DISABLE_INNERTUBE").as_deref(),
+        Ok("1" | "true" | "TRUE")
+    )
 }
 
 fn parse_search_results(stdout: &str) -> Result<Vec<SearchResult>, CadenceError> {
@@ -311,10 +320,20 @@ impl YtDlpService {
             search_cache: Arc::new(DashMap::new()),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_YT_DLP)),
             circuit_breaker: Arc::new(tokio::sync::Mutex::new(CircuitBreaker::new())),
+            innertube: Arc::new(InnerTubeClient::new()),
         }
     }
 
-    /// Busca en YouTube y retorna resultados.
+    async fn ensure_circuit_closed(&self) -> Result<(), CadenceError> {
+        if !self.circuit_breaker.lock().await.can_execute() {
+            return Err(CadenceError::YtDlpExecution {
+                message: "Circuit breaker open - too many failures".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Busca en YouTube y retorna resultados (vía InnerTube HTTP rápido con respaldo yt-dlp).
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchResult>, CadenceError> {
         let cache_key = format!("search:{}:{}", query, limit);
 
@@ -327,15 +346,42 @@ impl YtDlpService {
             return Ok(cached.value.clone());
         }
 
+        self.ensure_circuit_closed().await?;
+
         let trimmed = query.trim();
         let direct_id = extract_youtube_video_id(trimmed);
+
+        // Vía rápida HTTP nativa en Rust (sin levantar proceso Python ni usar semáforo yt-dlp).
+        if innertube_enabled() {
+            if let Some(ref id) = direct_id {
+                if let Some(track) = self.innertube.video_metadata(id).await {
+                    let results = vec![track];
+                    self.cleanup_expired();
+                    self.cache_search_results(cache_key, &results);
+                    return Ok(results);
+                }
+            } else if let Some(results) = self.innertube.search(trimmed, limit).await {
+                if !results.is_empty() {
+                    self.cleanup_expired();
+                    self.cache_search_results(cache_key, &results);
+                    return Ok(results);
+                }
+            }
+        }
+
         let search_spec = if let Some(ref id) = direct_id {
             format!("https://www.youtube.com/watch?v={id}")
         } else {
             format!("ytsearch{limit}:{trimmed}")
         };
         self.execute(
-            self.run_yt_dlp_search(&["--flat-playlist", "-j", &search_spec]),
+            self.run_yt_dlp_search(&[
+                "--no-config",
+                "--no-warnings",
+                "--flat-playlist",
+                "-j",
+                &search_spec,
+            ]),
             |results| {
                 self.cache_search_results(cache_key, results);
             },
@@ -351,12 +397,25 @@ impl YtDlpService {
         if limit == 0 || !is_youtube_video_id(seed_video_id) {
             return Ok(Vec::new());
         }
+        self.ensure_circuit_closed().await?;
+
+        if innertube_enabled() {
+            if let Some(results) = self.innertube.radio_mix(seed_video_id, limit).await {
+                let filtered = radio_results(results, seed_video_id, limit);
+                if !filtered.is_empty() {
+                    return Ok(filtered);
+                }
+            }
+        }
+
         let mix_url =
             format!("https://www.youtube.com/watch?v={seed_video_id}&list=RD{seed_video_id}");
         let playlist_end = limit.saturating_add(1).to_string();
         let results = self
             .execute(
                 self.run_yt_dlp_search(&[
+                    "--no-config",
+                    "--no-warnings",
                     "--flat-playlist",
                     "--yes-playlist",
                     "--playlist-end",
@@ -370,7 +429,7 @@ impl YtDlpService {
         Ok(radio_results(results, seed_video_id, limit))
     }
 
-    /// Resuelve un video ID a URL de audio directa.
+    /// Resuelve un video ID a URL de audio directa (~300 ms vía InnerTube, fallback yt-dlp).
     pub async fn resolve_audio(&self, video_id: &str) -> Result<String, CadenceError> {
         // Check cache first (liberar guard inmediatamente para evitar deadlock en el shard de DashMap)
         let cached_url = self
@@ -384,9 +443,27 @@ impl YtDlpService {
             return Ok(url);
         }
 
+        self.ensure_circuit_closed().await?;
+
+        if innertube_enabled() && is_youtube_video_id(video_id) {
+            if let Some(url) = self.innertube.resolve_audio_url(video_id).await {
+                self.cleanup_expired();
+                self.cache_audio_url(video_id, &url);
+                return Ok(url);
+            }
+        }
+
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         self.execute(
-            self.run_yt_dlp_resolve(&["-f", "bestaudio", "-g", &watch_url]),
+            self.run_yt_dlp_resolve(&[
+                "--no-config",
+                "--no-playlist",
+                "--no-warnings",
+                "-f",
+                "bestaudio",
+                "-g",
+                &watch_url,
+            ]),
             |url| {
                 self.cache_audio_url(video_id, url);
             },
@@ -668,7 +745,7 @@ mod tests {
         let result = SearchResult::from(entry);
         assert_eq!(
             result.thumbnail_url,
-            "https://i.ytimg.com/vi/abc123/mqdefault.jpg"
+            "https://i.ytimg.com/vi/abc123/hqdefault.jpg"
         );
     }
 

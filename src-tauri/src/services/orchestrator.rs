@@ -220,6 +220,7 @@ pub enum OrchestratorEvent {
     },
     QueueUpdated(Vec<QueueItem>),
     RadioChanged(bool),
+    ShuffleChanged(bool),
     AudioPresetChanged(crate::models::player_state::AudioPreset),
     SpeedChanged(f64),
     /// Tick periódico para mover la barra de progreso sin polling desde el
@@ -291,6 +292,7 @@ pub struct PlayerOrchestrator {
     effects: Mutex<()>,
     queue_id_counter: AtomicU64,
     radio_enabled: AtomicBool,
+    shuffle_enabled: AtomicBool,
     radio_request: Mutex<Option<RadioRequest>>,
     recent_video_ids: Mutex<VecDeque<String>>,
     session: Option<SessionStore>,
@@ -344,7 +346,8 @@ impl PlayerOrchestrator {
             loaded_intent: AtomicU64::new(0),
             effects: Mutex::new(()),
             queue_id_counter: AtomicU64::new(1),
-            radio_enabled: AtomicBool::new(false),
+            radio_enabled: AtomicBool::new(true),
+            shuffle_enabled: AtomicBool::new(false),
             radio_request: Mutex::new(None),
             recent_video_ids: Mutex::new(VecDeque::with_capacity(RADIO_HISTORY)),
             session: None,
@@ -399,6 +402,8 @@ impl PlayerOrchestrator {
             store_f64(&self.desired_volume, volume);
             self.radio_enabled
                 .store(snapshot.radio_enabled, Ordering::SeqCst);
+            self.shuffle_enabled
+                .store(snapshot.shuffle_enabled, Ordering::SeqCst);
             last = snapshot.last_track.map(|track| LastSession {
                 track,
                 position_seconds: snapshot.last_position_seconds.max(0.0),
@@ -468,6 +473,7 @@ impl PlayerOrchestrator {
                 load_f64(&self.desired_volume),
                 last,
                 self.radio_enabled.load(Ordering::SeqCst),
+                self.shuffle_enabled.load(Ordering::SeqCst),
             );
             session.write(snapshot).await;
         }
@@ -489,7 +495,7 @@ impl PlayerOrchestrator {
         last.is_available().then_some(last)
     }
 
-    pub async fn resume_session(&self) -> Result<(), CadenceError> {
+    pub async fn resume_session(self: &Arc<Self>) -> Result<(), CadenceError> {
         let expected = self.intent.load(Ordering::SeqCst);
         let Some(last) = self.get_last_session().await else {
             return Ok(());
@@ -603,12 +609,28 @@ impl PlayerOrchestrator {
             }
             FileLoaded { load_id } => {
                 let _effects = self.effects.lock().await;
+                let intent = self.intent.load(Ordering::SeqCst);
                 if self.owns(self.loaded_intent.load(Ordering::SeqCst))
                     && self.load_id.load(Ordering::SeqCst) == load_id
                 {
                     self.recovery_attempts.store(0, Ordering::SeqCst);
                     if self.session.is_some() {
                         self.apply_session_seek(load_id, true, None).await;
+                    }
+                    if self
+                        .next_queue_item(&self.queue.read().await)
+                        .await
+                        .is_none()
+                    {
+                        if let Some(seed) = self
+                            .current_track
+                            .read()
+                            .await
+                            .clone()
+                            .filter(|track| self.can_start_radio(&track.id))
+                        {
+                            self.start_radio_refill(seed.id, intent, false).await;
+                        }
                     }
                 }
             }
@@ -910,12 +932,38 @@ impl PlayerOrchestrator {
     }
 
     /// Carga y reproduce un track.
-    pub async fn play(&self, track: SearchResult) -> Result<(), CadenceError> {
+    pub async fn play(self: &Arc<Self>, track: SearchResult) -> Result<(), CadenceError> {
         self.play_entry(track, None).await
     }
 
+    /// Reemplaza la cola por una lista de pistas y comienza por `start_index`.
+    pub async fn play_tracks(
+        self: &Arc<Self>,
+        tracks: Vec<SearchResult>,
+        start_index: usize,
+    ) -> Result<(), CadenceError> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        let selected = {
+            let _effects = self.effects.lock().await;
+            *self.radio_request.lock().await = None;
+            let mut queue = self.queue.write().await;
+            *queue = tracks
+                .into_iter()
+                .map(|track| self.new_queue_item(track))
+                .collect();
+            *self.current_queue_index.write().await = None;
+            self.queue_gap.store(false, Ordering::SeqCst);
+            self.queue_changed(&queue);
+            queue[idx].clone()
+        };
+        self.play_entry(selected.track, Some(selected.id)).await
+    }
+
     async fn play_entry(
-        &self,
+        self: &Arc<Self>,
         track: SearchResult,
         entry_id: Option<String>,
     ) -> Result<(), CadenceError> {
@@ -923,7 +971,7 @@ impl PlayerOrchestrator {
     }
 
     async fn play_entry_owned(
-        &self,
+        self: &Arc<Self>,
         track: SearchResult,
         entry_id: Option<String>,
         expected: Option<u64>,
@@ -1209,13 +1257,65 @@ impl PlayerOrchestrator {
         if enabled
             && self.loaded_intent.load(Ordering::SeqCst) == intent
             && *self.mode.read().await == PlayerMode::Playing
-            && self.queue.read().await.is_empty()
+            && self
+                .next_queue_item(&self.queue.read().await)
+                .await
+                .is_none()
         {
             let seed = self.current_track.read().await.clone();
             if let Some(seed) = seed.filter(|track| self.can_start_radio(&track.id)) {
                 self.start_radio_refill(seed.id, intent, false).await;
             }
         }
+    }
+
+    pub async fn set_shuffle(self: &Arc<Self>, enabled: bool) {
+        let _effects = self.effects.lock().await;
+        let changed = self.shuffle_enabled.swap(enabled, Ordering::SeqCst) != enabled;
+        if changed {
+            let _ = self
+                .event_tx
+                .send(OrchestratorEvent::ShuffleChanged(enabled));
+            self.session_changed();
+        }
+        if !enabled {
+            return;
+        }
+        let mut queue = self.queue.write().await;
+        let start = match *self.current_queue_index.read().await {
+            Some(idx) if self.queue_gap.load(Ordering::SeqCst) => idx.min(queue.len()),
+            Some(idx) => (idx + 1).min(queue.len()),
+            None => 0,
+        };
+        let tail_len = queue.len().saturating_sub(start);
+        if tail_len <= 1 {
+            return;
+        }
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            ^ ((queue.len() as u64) << 17)
+            ^ self.queue_id_counter.load(Ordering::Relaxed);
+        if seed == 0 {
+            seed = 0x9e37_79b9_7f4a_7c15;
+        }
+        let original_first_id = queue[start].id.clone();
+        for i in (start + 1..queue.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let range = i - start + 1;
+            let j = start + (seed as usize % range);
+            queue.swap(i, j);
+        }
+        if tail_len == 2 && queue[start].id == original_first_id {
+            queue.swap(start, start + 1);
+        }
+        self.queue_changed(&queue);
+        drop(queue);
+        drop(_effects);
+        self.prefetch_next_track().await;
     }
 
     fn can_start_radio(&self, seed: &str) -> bool {
@@ -1242,10 +1342,10 @@ impl PlayerOrchestrator {
 
         let player = self.clone();
         tokio::spawn(async move {
-            let results = player
-                .resolver
-                .radio(&seed, (RADIO_HISTORY + RADIO_BATCH) as u32)
-                .await;
+            let history_len = player.recent_video_ids.lock().await.len();
+            let fetch_limit =
+                (history_len + RADIO_BATCH + 4).min(RADIO_HISTORY + RADIO_BATCH) as u32;
+            let results = player.resolver.radio(&seed, fetch_limit).await;
             player
                 .finish_radio_refill(&seed, intent, autoplay, results)
                 .await;
@@ -1278,11 +1378,7 @@ impl PlayerOrchestrator {
         let autoplay = autoplay.load(Ordering::SeqCst);
         if !self.owns(intent)
             || !self.can_start_radio(seed)
-            || if autoplay {
-                self.next_queue_item(&queue).await.is_some()
-            } else {
-                !queue.is_empty()
-            }
+            || self.next_queue_item(&queue).await.is_some()
         {
             return;
         }
@@ -1345,19 +1441,37 @@ impl PlayerOrchestrator {
         }
     }
 
-    /// Salta al siguiente tema en la cola.
-    pub async fn next(&self) -> Result<(), CadenceError> {
+    /// Salta al siguiente tema en la cola o continúa con la radio si está activa.
+    pub async fn next(self: &Arc<Self>) -> Result<(), CadenceError> {
         self.next_owned(None).await
     }
 
-    async fn next_owned(&self, expected: Option<u64>) -> Result<(), CadenceError> {
+    async fn next_owned(self: &Arc<Self>, expected: Option<u64>) -> Result<(), CadenceError> {
         let next_track = self.next_queue_item(&self.queue.read().await).await;
         if let Some(item) = next_track {
-            self.play_entry_owned(item.track, Some(item.id), expected)
-                .await
-        } else {
-            self.stop_owned(expected).await
+            return self
+                .play_entry_owned(item.track, Some(item.id), expected)
+                .await;
         }
+        {
+            let _effects = self.effects.lock().await;
+            let current_intent = self.intent.load(Ordering::SeqCst);
+            if expected.is_none_or(|e| e == current_intent)
+                && self.loaded_intent.load(Ordering::SeqCst) == current_intent
+            {
+                if let Some(seed) = self
+                    .current_track
+                    .read()
+                    .await
+                    .clone()
+                    .filter(|track| self.can_start_radio(&track.id))
+                {
+                    self.start_radio_refill(seed.id, current_intent, true).await;
+                    return Ok(());
+                }
+            }
+        }
+        self.stop_owned(expected).await
     }
 
     async fn next_queue_item(&self, queue: &[QueueItem]) -> Option<QueueItem> {
@@ -1387,7 +1501,7 @@ impl PlayerOrchestrator {
     }
 
     /// Retrocede al tema anterior en la cola o reinicia si lleva más de 3 segundos.
-    pub async fn previous(&self) -> Result<(), CadenceError> {
+    pub async fn previous(self: &Arc<Self>) -> Result<(), CadenceError> {
         let position = load_f64(&self.last_position);
         if position > 3.0 {
             return self.seek(0.0).await;
@@ -1549,7 +1663,7 @@ impl PlayerOrchestrator {
         self.queue_changed(&queue);
     }
 
-    pub async fn play_queue_index(&self, index: usize) -> Result<(), CadenceError> {
+    pub async fn play_queue_index(self: &Arc<Self>, index: usize) -> Result<(), CadenceError> {
         let track = {
             let queue = self.queue.read().await;
             if index >= queue.len() {
@@ -1562,7 +1676,7 @@ impl PlayerOrchestrator {
         self.play_entry(track.track, Some(track.id)).await
     }
 
-    pub async fn play_queue_item(&self, id: &str) -> Result<(), CadenceError> {
+    pub async fn play_queue_item(self: &Arc<Self>, id: &str) -> Result<(), CadenceError> {
         let item = {
             let queue = self.queue.read().await;
             queue.iter().find(|item| item.id == id).cloned()
@@ -1571,6 +1685,29 @@ impl PlayerOrchestrator {
             message: "This queue item is no longer in the queue.".into(),
         })?;
         self.play_entry(item.track, Some(item.id)).await
+    }
+
+    pub async fn move_queue_item(&self, from_index: usize, to_index: usize) -> bool {
+        let _effects = self.effects.lock().await;
+        let mut queue = self.queue.write().await;
+        if from_index >= queue.len() || to_index >= queue.len() || from_index == to_index {
+            return false;
+        }
+        let current_id = {
+            let current_idx = *self.current_queue_index.read().await;
+            current_idx.and_then(|idx| queue.get(idx).map(|item| item.id.clone()))
+        };
+        let item = queue.remove(from_index);
+        queue.insert(to_index, item);
+        if let Some(active_id) = current_id {
+            *self.current_queue_index.write().await =
+                queue.iter().position(|entry| entry.id == active_id);
+        }
+        self.queue_changed(&queue);
+        drop(queue);
+        drop(_effects);
+        self.prefetch_next_track().await;
+        true
     }
 
     /// Obtiene estado completo para el frontend.
@@ -1606,6 +1743,7 @@ impl PlayerOrchestrator {
             volume: load_f64(&self.desired_volume),
             looping: self.desired_loop.load(Ordering::SeqCst),
             radio_enabled: self.radio_enabled.load(Ordering::SeqCst),
+            shuffle_enabled: self.shuffle_enabled.load(Ordering::SeqCst),
             connected: mpv_status.connected,
             audio_preset: self.get_audio_preset().await,
             speed: self.get_speed(),
@@ -1773,13 +1911,13 @@ mod tests {
     async fn next_from_paused_waits_for_unpause_ack_before_publishing_playing() {
         let (mpv, mut commands) = MpvPlayer::controlled_fake();
         let mpv = Arc::new(mpv);
-        let player = PlayerOrchestrator::new(
+        let player = Arc::new(PlayerOrchestrator::new(
             PlaybackController::new(mpv.clone()),
             TrackResolver::new(Arc::new(YtDlpService::new())),
             mpv.subscribe_events(),
             mpv.subscribe_status(),
             None,
-        );
+        ));
         let starting = player.play(track("playing"));
         let acknowledge_start = async {
             loop {
@@ -2091,6 +2229,7 @@ mod tests {
             let seed = youtube("dQw4w9WgXcQ");
             let next = youtube("nextTrack01");
             let (player, fake) = radio_fixture(vec![next.clone()], true, false);
+            player.set_radio(false).await;
             let gate = fake.gate.as_ref().unwrap();
             player.play(seed.clone()).await.unwrap();
             player.clear_queue().await;
@@ -2165,6 +2304,7 @@ mod tests {
                 position_seconds: 15.0,
             }),
             true,
+            false,
         );
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         let (fixture, _) = radio_fixture(vec![], false, false);
@@ -2243,6 +2383,7 @@ mod tests {
                 },
                 position_seconds: 20.0,
             }),
+            false,
             false,
         );
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -2954,5 +3095,94 @@ mod tests {
         assert!(is_abort_reason("quit"));
         assert!(!is_abort_reason("eof"));
         assert!(!is_abort_reason("error"));
+    }
+
+    #[tokio::test]
+    async fn radio_enabled_defaults_to_true_and_prefills_on_file_loaded_with_single_track_in_queue()
+    {
+        let next = youtube("nextTrack01");
+        let (player, fake) = radio_fixture(vec![next.clone()], false, false);
+        assert!(player.get_state().await.radio_enabled);
+
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+        let load_id = player.load_id.load(Ordering::SeqCst);
+        player
+            .handle_mpv_event(MpvEvent::FileLoaded { load_id })
+            .await;
+
+        radio_completed(&fake).await;
+        let queue = player.get_queue().await;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[1].track, next);
+        assert_eq!(
+            player.get_state().await.current,
+            Some(youtube("dQw4w9WgXcQ"))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_radio_true_prefills_when_only_current_track_is_in_queue() {
+        let next = youtube("nextTrack01");
+        let (player, fake) = radio_fixture(vec![next.clone()], false, false);
+        player.set_radio(false).await;
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+
+        assert_eq!(player.get_queue().await.len(), 1);
+        player.set_radio(true).await;
+
+        radio_completed(&fake).await;
+        let queue = player.get_queue().await;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[1].track, next);
+    }
+
+    #[tokio::test]
+    async fn next_at_end_of_queue_triggers_radio_instead_of_stopping() {
+        let next = youtube("nextTrack01");
+        let (player, fake) = radio_fixture(vec![next.clone()], false, false);
+        player.play(youtube("dQw4w9WgXcQ")).await.unwrap();
+
+        player.next().await.unwrap();
+        radio_completed(&fake).await;
+
+        assert_eq!(player.get_state().await.current, Some(next));
+    }
+
+    #[tokio::test]
+    async fn play_tracks_replaces_queue_and_auto_advances_on_eof() {
+        let player = fixture();
+        player.play(track("stale")).await.unwrap();
+        let list = vec![track("uno"), track("dos"), track("tres")];
+
+        player.play_tracks(list, 1).await.unwrap();
+        assert_eq!(player.get_queue().await.len(), 3);
+        assert_eq!(player.get_state().await.current.unwrap().title, "dos");
+
+        eof(&player).await;
+        assert_eq!(player.get_state().await.current.unwrap().title, "tres");
+    }
+
+    #[tokio::test]
+    async fn move_queue_item_preserves_active_index_and_set_shuffle_keeps_current_first() {
+        let player = fixture();
+        let list = vec![track("A"), track("B"), track("C"), track("D")];
+        player.play_tracks(list, 1).await.unwrap();
+
+        assert!(player.move_queue_item(3, 1).await);
+        let queue = player.get_queue().await;
+        let titles: Vec<_> = queue.iter().map(|i| i.track.title.as_str()).collect();
+        assert_eq!(titles, vec!["A", "D", "B", "C"]);
+        assert_eq!(*player.current_queue_index.read().await, Some(2));
+
+        let mut events = player.subscribe_events();
+        player.set_shuffle(true).await;
+        assert!(player.get_state().await.shuffle_enabled);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            OrchestratorEvent::ShuffleChanged(true)
+        ));
+        let shuffled = player.get_queue().await;
+        assert_eq!(shuffled[2].track.title, "B");
+        assert_eq!(shuffled.len(), 4);
     }
 }

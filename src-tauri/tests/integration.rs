@@ -150,6 +150,7 @@ cat "$dir/search_result.json"
         let original_path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", format!("{}:{}", dir.display(), original_path));
         std::env::set_var("CADENCE_TEST_DIR", dir.as_os_str());
+        std::env::set_var("CADENCE_DISABLE_INNERTUBE", "1");
 
         let socket = dir.join("mpv.sock");
         Self {
@@ -198,6 +199,7 @@ cat "$dir/search_result.json"
 impl Drop for Fixture {
     fn drop(&mut self) {
         std::env::set_var("PATH", &self.original_path);
+        std::env::remove_var("CADENCE_DISABLE_INNERTUBE");
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

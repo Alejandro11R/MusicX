@@ -33,6 +33,8 @@ pub struct PlayerState {
     pub looping: bool,
     #[serde(default)]
     pub radio_enabled: bool,
+    #[serde(default)]
+    pub shuffle_enabled: bool,
     /// Si el socket con mpv está conectado. El frontend muestra un aviso de
     /// reconexión cuando pasa a `false`.
     #[serde(default = "default_connected")]
@@ -76,6 +78,7 @@ mod tests {
             volume: 60.0,
             looping: true,
             radio_enabled: true,
+            shuffle_enabled: false,
             connected: true,
             audio_preset: AudioPreset::Lofi,
             speed: 1.15,
@@ -97,6 +100,7 @@ mod tests {
             volume: 100.0,
             looping: false,
             radio_enabled: false,
+            shuffle_enabled: false,
             connected: true,
             audio_preset: AudioPreset::Normal,
             speed: 1.0,
