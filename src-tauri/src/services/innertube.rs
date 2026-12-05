@@ -11,24 +11,29 @@ const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?p
 const INNERTUBE_NEXT_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 /// Cliente HTTP nativo para YouTube InnerTube con pool keep-alive persistente.
 /// Permite búsquedas, metadatos, Mix/Radio y resolución directa de audio sin
 /// levantar subprocesos Python, dejando `yt-dlp` únicamente como respaldo.
 pub struct InnerTubeClient {
     http: reqwest::Client,
+    visitor_data: tokio::sync::RwLock<Option<String>>,
 }
 
 impl InnerTubeClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(7))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
             .user_agent(WEB_USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self {
+            http,
+            visitor_data: tokio::sync::RwLock::new(None),
+        }
     }
 
     /// Búsqueda de videos musicales vía InnerTube `WEB` (`params: "EgIQAQ=="`).
@@ -63,26 +68,21 @@ impl InnerTubeClient {
         }
 
         let data: Value = resp.json().await.ok()?;
+        self.cache_visitor_data_from_response(&data).await;
         let tracks = parse_search_response(&data, limit as usize);
         (!tracks.is_empty()).then_some(tracks)
     }
 
-    /// Metadatos rápidos (~300 ms) para un video ID pegado por enlace directo.
+    /// Metadatos rápidos para un video ID pegado por enlace directo.
     pub async fn video_metadata(&self, video_id: &str) -> Option<SearchResult> {
-        let data = self.fetch_player(video_id, PlayerClient::AndroidVr).await?;
+        let data = self.fetch_visionos_player(video_id).await?;
         parse_player_metadata(&data, video_id)
     }
 
-    /// Resuelve la URL directa de mayor bitrate de audio usando `ANDROID_VR` y luego `IOS`.
+    /// Resuelve la URL directa de mayor bitrate de audio usando `VISIONOS 1.02` + `visitorData`.
     pub async fn resolve_audio_url(&self, video_id: &str) -> Option<String> {
-        for client in [PlayerClient::AndroidVr, PlayerClient::Ios] {
-            if let Some(data) = self.fetch_player(video_id, client).await {
-                if let Some(url) = extract_best_audio_url(&data) {
-                    return Some(url);
-                }
-            }
-        }
-        None
+        let data = self.fetch_visionos_player(video_id).await?;
+        extract_best_audio_url(&data)
     }
 
     /// Obtiene canciones relacionadas del Mix `RD<video_id>` para Radio Infinita.
@@ -117,67 +117,110 @@ impl InnerTubeClient {
         }
 
         let data: Value = resp.json().await.ok()?;
+        self.cache_visitor_data_from_response(&data).await;
         let tracks = parse_next_mix_response(&data, seed_video_id, limit as usize);
         (!tracks.is_empty()).then_some(tracks)
     }
 
-    async fn fetch_player(&self, video_id: &str, client: PlayerClient) -> Option<Value> {
+    async fn cache_visitor_data_from_response(&self, data: &Value) {
+        if let Some(vd) = data
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.visitor_data.write().await = Some(vd.to_string());
+        }
+    }
+
+    async fn ensure_visitor_data(&self, video_id: &str) -> String {
+        if let Some(existing) = self.visitor_data.read().await.clone() {
+            if !existing.is_empty() {
+                return existing;
+            }
+        }
+
+        let payload = json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.00"
+                }
+            }
+        });
+
+        if let Ok(resp) = self
+            .http
+            .post(INNERTUBE_PLAYER_URL)
+            .json(&payload)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(data) = resp.json::<Value>().await {
+                    self.cache_visitor_data_from_response(&data).await;
+                }
+            }
+        }
+
+        self.visitor_data.read().await.clone().unwrap_or_default()
+    }
+
+    async fn fetch_visionos_player(&self, video_id: &str) -> Option<Value> {
+        let visitor_data = self.ensure_visitor_data(video_id).await;
+
+        let mut client = serde_json::Map::from_iter([
+            ("clientName".to_string(), json!("VISIONOS")),
+            ("clientVersion".to_string(), json!("1.02")),
+            ("deviceMake".to_string(), json!("Apple")),
+            ("deviceModel".to_string(), json!("RealityDevice17,1")),
+            ("osName".to_string(), json!("visionOS")),
+            ("osVersion".to_string(), json!("26.5.23O471")),
+            ("userAgent".to_string(), json!(VISIONOS_USER_AGENT)),
+            ("hl".to_string(), json!("en")),
+            ("timeZone".to_string(), json!("UTC")),
+            ("gl".to_string(), json!("US")),
+            ("utcOffsetMinutes".to_string(), json!(0)),
+        ]);
+        if !visitor_data.is_empty() {
+            client.insert("visitorData".to_string(), json!(visitor_data));
+        }
+
         let payload = json!({
             "context": {
-                "client": client.client_json()
+                "client": Value::Object(client)
             },
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true
         });
 
-        let resp = self
+        let mut req = self
             .http
             .post(INNERTUBE_PLAYER_URL)
-            .json(&payload)
-            .send()
-            .await
-            .ok()?;
+            .header("User-Agent", VISIONOS_USER_AGENT)
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", "1.02");
 
+        if !visitor_data.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &visitor_data);
+        }
+
+        let resp = req.json(&payload).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
 
-        resp.json().await.ok()
+        let data: Value = resp.json().await.ok()?;
+        self.cache_visitor_data_from_response(&data).await;
+        Some(data)
     }
 }
 
 impl Default for InnerTubeClient {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PlayerClient {
-    AndroidVr,
-    Ios,
-}
-
-impl PlayerClient {
-    fn client_json(self) -> Value {
-        match self {
-            PlayerClient::AndroidVr => json!({
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.61.48",
-                "androidSdkVersion": 32,
-                "hl": "en",
-                "gl": "US"
-            }),
-            PlayerClient::Ios => json!({
-                "clientName": "IOS",
-                "clientVersion": "20.10.4",
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "hl": "en",
-                "gl": "US"
-            }),
-        }
     }
 }
 

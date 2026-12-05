@@ -21,6 +21,7 @@ const SEARCH_CACHE_CAPACITY: usize = 200;
 const AUDIO_CACHE_CAPACITY: usize = 500;
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const CIRCUIT_BREAKER_RESET: Duration = Duration::from_secs(60);
+const INNERTUBE_BYPASS_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Entrada de yt-dlp en modo flat-playlist.
 #[derive(Debug, Deserialize)]
@@ -215,6 +216,7 @@ impl CircuitBreaker {
 pub struct YtDlpService {
     cache: Arc<DashMap<String, CacheEntry<String>>>,
     search_cache: Arc<DashMap<String, CacheEntry<Vec<SearchResult>>>>,
+    innertube_bypass: Arc<DashMap<String, Instant>>,
     semaphore: Arc<Semaphore>,
     circuit_breaker: Arc<tokio::sync::Mutex<CircuitBreaker>>,
     innertube: Arc<InnerTubeClient>,
@@ -318,10 +320,17 @@ impl YtDlpService {
         Self {
             cache: Arc::new(DashMap::new()),
             search_cache: Arc::new(DashMap::new()),
+            innertube_bypass: Arc::new(DashMap::new()),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_YT_DLP)),
             circuit_breaker: Arc::new(tokio::sync::Mutex::new(CircuitBreaker::new())),
             innertube: Arc::new(InnerTubeClient::new()),
         }
+    }
+
+    fn is_innertube_bypassed(&self, video_id: &str) -> bool {
+        self.innertube_bypass
+            .get(video_id)
+            .is_some_and(|expires_at| Instant::now() < *expires_at)
     }
 
     async fn ensure_circuit_closed(&self) -> Result<(), CadenceError> {
@@ -445,7 +454,10 @@ impl YtDlpService {
 
         self.ensure_circuit_closed().await?;
 
-        if innertube_enabled() && is_youtube_video_id(video_id) {
+        if innertube_enabled()
+            && is_youtube_video_id(video_id)
+            && !self.is_innertube_bypassed(video_id)
+        {
             if let Some(url) = self.innertube.resolve_audio_url(video_id).await {
                 self.cleanup_expired();
                 self.cache_audio_url(video_id, &url);
@@ -523,15 +535,19 @@ impl YtDlpService {
         );
     }
 
-    /// Invalida cache para un video específico.
+    /// Invalida cache para un video específico y fuerza fallback temporal a yt-dlp.
     pub fn invalidate(&self, video_id: &str) {
         self.cache.remove(video_id);
+        self.innertube_bypass
+            .insert(video_id.to_string(), Instant::now() + INNERTUBE_BYPASS_TTL);
     }
 
     /// Limpia cache expirado.
     pub fn cleanup_expired(&self) {
         self.cache.retain(|_, v| v.is_valid());
         self.search_cache.retain(|_, v| v.is_valid());
+        let now = Instant::now();
+        self.innertube_bypass.retain(|_, exp| now < *exp);
     }
 
     /// Ejecuta yt-dlp para búsqueda y parsea resultados.
@@ -1089,5 +1105,13 @@ mod tests {
         );
         assert_eq!(extract_youtube_video_id("daft punk"), None);
         assert_eq!(extract_youtube_video_id(""), None);
+    }
+
+    #[test]
+    fn invalidate_marks_video_for_innertube_bypass() {
+        let service = YtDlpService::new();
+        assert!(!service.is_innertube_bypassed("dQw4w9WgXcQ"));
+        service.invalidate("dQw4w9WgXcQ");
+        assert!(service.is_innertube_bypassed("dQw4w9WgXcQ"));
     }
 }
